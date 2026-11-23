@@ -2,6 +2,7 @@ import { html, Component, css, keyframes, persist } from '../../lib.js';
 import { Tabs } from './Tabs.js';
 import { ChatDialog } from './ChatDialog.js';
 import { Dialog } from './Dialog.js';
+import * as unread from './unread.js';
 
 const cl = {};
 
@@ -44,7 +45,10 @@ export class Chat extends Component {
 
     componentDidMount() {
         this._fetchThreadList();
+        this._unsub = unread.subscribe(() => this.forceUpdate());
     }
+
+    componentWillUnmount() { this._unsub?.(); }
 
     async _fetchThreadList() {
         let list = {};
@@ -57,6 +61,7 @@ export class Chat extends Component {
         const threads = Object.fromEntries(
             Object.entries(list).map(([id, info]) => [id, info?.name || ''])
         );
+        for (const tid in unread.counts()) if (tid && !(tid in threads)) unread.forget(tid);   // удалён, пока дашборд был закрыт
         this.setState(({ tabs, activeTab }) => {
             // Выкидываем tabs, которых нет в server registry. '' (primary)
             let valid = tabs.filter(id => id === '' || id in threads);
@@ -66,8 +71,24 @@ export class Chat extends Component {
                 tabs: valid,
                 activeTab: valid.includes(activeTab) ? activeTab : valid[0],
             };
-        }, () => this._persist());
+        }, () => {
+            this._persist();
+            for (const tid in threads) if (!this.state.tabs.includes(tid)) this._loadClosed(tid);
+        });
         // _pending дренит componentDidUpdate когда видит ready=true.
+    }
+
+    // Закрытый тред: его ленту никто не грузит — берём историю, чтобы посчитать пришедшее без нас (число — в «Истории тредов»).
+    async _loadClosed(tid) {
+        let events = [];
+        try {
+            const r = await fetch(`api/history?thread_id=${encodeURIComponent(tid)}`);
+            if (r.ok) ({ events } = await r.json());
+        } catch (e) {
+            console.warn('history fetch failed', e);
+        }
+        for (const e of events || []) if (e.method === 'send_message' && e.final !== false) unread.loaded(tid, e.id);
+        if (events?.[0]?.id != null) unread.readBefore(tid, events[0].id);
     }
 
     componentDidUpdate() {
@@ -94,6 +115,7 @@ export class Chat extends Component {
                 const active = activeTab === ev.uuid ? (next[0] || '') : activeTab;
                 return { threads: t, tabs: next, activeTab: active, processingByThread: p };
             }, () => this._persist());
+            unread.forget(ev.uuid);
             return;
         }
         if (m === 'send_processing') {
@@ -104,6 +126,12 @@ export class Chat extends Component {
         }
         this._dialogs[tid]?.handleEvent(ev);
     }    
+
+    _onUnreadClick = (id) => (e) => {
+        e.stopPropagation();
+        this._dialogs[id]?.jumpToUnread();
+        this.setState({ activeTab: id }, () => this._persist());
+    };
 
     _persist() {
         if (this.props.threadsEnabled === false) return;
@@ -177,7 +205,7 @@ export class Chat extends Component {
                 ? html`<div class=${cl.historyEmpty}>Все треды уже открыты</div>`
                 : html`<div class=${cl.historyList}>${closed.map(([id, label]) => html`
                     <div key=${id} class=${cl.historyItem}>
-                        <span class=${label ? '' : cl.untitled} onClick=${() => this._openTabFromHistory(id)}>${label || 'Untitled'}</span>
+                        <span class=${label ? '' : cl.untitled} onClick=${() => this._openTabFromHistory(id)}>${label || 'Untitled'}${unread.counts()[id] ? html`<span class=${cl.unread}>${unread.counts()[id]}</span>` : null}</span>
                         <button class=${cl.deleteBtn} title="Удалить" onClick=${(e) => { e.stopPropagation(); this._deleteThread(id, label); }}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>
                     </div>`)}
                 </div>`}
@@ -199,12 +227,13 @@ export class Chat extends Component {
 
     render({ connected, className, threadsEnabled = true }, { tabs, activeTab, processingByThread, threads, ready }) {
         if (!ready) return null;
+        const counts = unread.counts();
         const tabsRender = tabs.map(id => {
             const name = threads[id] || '';
             return {
                 id,
                 tooltip: id || '(primary)',
-                label: html`<span class=${name ? '' : cl.untitled}>${name || 'Untitled'}</span>${processingByThread[id] ? html`<span class=${cl.tabSpinner}></span>` : null}`,
+                label: html`<span class=${name ? '' : cl.untitled}>${name || 'Untitled'}</span>${processingByThread[id] ? html`<span class=${cl.tabSpinner}></span>` : null}${counts[id] ? html`<span class=${cl.unread} title="Непрочитанные — к первому" onClick=${this._onUnreadClick(id)}>${counts[id]}</span>` : null}`,
                 closable: threadsEnabled,
             };
         });
@@ -246,6 +275,11 @@ cl.chat = css`
   &, & * { box-sizing: border-box; }
 `;
 cl.hidden = css`display: none !important;`;
+cl.unread = css`
+  display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px; vertical-align: 1px;
+  background: color-mix(in srgb, var(--accent) 30%, var(--surface2)); color: var(--text);
+  font-size: 10px; font-weight: 600; line-height: 15px; text-align: center; cursor: pointer;
+`;
 cl.tabBar = css`
   display: flex; align-items: stretch;
   border-bottom: 1px solid var(--border);

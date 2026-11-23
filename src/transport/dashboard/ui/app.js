@@ -12,6 +12,7 @@ import { WebView } from './components/WebView.js';
 import { api, currentRoot, setCurrentRoot } from './components/api.js';
 import { applyAll } from './theme.js';
 import { openSettingsDialog } from './components/SettingsDialog.js';
+import * as unread from './components/common/unread.js';
 
 // Применяем сохранённые тему и размер шрифта до первого рендера, чтобы избежать flash.
 applyAll();
@@ -69,14 +70,12 @@ class App extends Component {
 
     componentDidMount() {
         this._lastSeenId = -1;
-        this._unread = 0;
-        navigator.clearAppBadge?.();
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) {
-                this._unread = 0;
-                navigator.clearAppBadge?.();
-            }
-        });
+        // Значок на иконке приложения — сумма непрочитанных по тредам.
+        const badge = () => {
+            const n = Object.values(unread.counts()).reduce((a, b) => a + b, 0);
+            n ? navigator.setAppBadge?.(n) : navigator.clearAppBadge?.();
+        };
+        unread.subscribe(badge); badge();
         this._connect();
         document.addEventListener('keydown', e => {
             if ((e.ctrlKey || e.metaKey) && e.key === 's') {
@@ -156,17 +155,17 @@ class App extends Component {
         if (this._ws?.readyState === WebSocket.OPEN) this._ws.send(JSON.stringify(msg));
     }
 
-    _onMessage(ev) {
+    _onMessage(ev, old = false) {
         if (ev.type === 'replay') {
-            for (const e of ev.events || []) this._onMessage(e);
+            // Первый replay после загрузки страницы — уже бывшие сообщения: как история (непрочитанные — что пришло без нас).
+            const first = this._lastSeenId < 0;
+            for (const e of ev.events || []) this._onMessage(e, first);
             return;
         }
         if (ev.id != null && ev.id > this._lastSeenId) this._lastSeenId = ev.id;
         if (ev.type === 'transport') {
+            if (ev.method === 'send_message' && ev.final !== false) (old ? unread.loaded : unread.arrived)(ev.thread_id || '', ev.id);
             this._chat?.handleMessage(ev);
-            if (document.hidden && ev.method === 'send_message' && ev.final !== false) {
-                navigator.setAppBadge?.(++this._unread);
-            }
         } else if (ev.type === 'log') {
             this.setState(({ logs }) => {
                 const cat = ev.category;

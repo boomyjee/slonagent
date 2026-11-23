@@ -1,5 +1,6 @@
 import { html, Component, css, keyframes, createContext } from '../../lib.js';
 import { Lightbox } from './Lightbox.js';
+import * as unread from './unread.js';
 
 const cl = {};
 
@@ -281,7 +282,39 @@ export class ChatDialog extends Component {
         // Snap down once the initial buffer replay has rendered.
         if (this._scroll) this._scroll.scrollTop = this._scroll.scrollHeight;
         this._fetchHistory();
-    }    
+        document.addEventListener('visibilitychange', this._markRead);
+    }
+
+    componentWillUnmount() {
+        document.removeEventListener('visibilitychange', this._markRead);
+    }
+
+    // Непрочитанные: сообщение прочитано, когда реально побывало на экране — вкладка браузера видна,
+    // тред показан, на экране не меньше половины сообщения (у длинного — половина ленты).
+    _markRead = () => {
+        const tid = this.props.threadId || '', sc = this._scroll;
+        if (!unread.counts()[tid]) return;
+        if (document.visibilityState !== 'visible' || !sc || !sc.getClientRects().length) return;
+        const v = sc.getBoundingClientRect();
+        for (const el of sc.querySelectorAll('[data-mid]')) {
+            const id = Number(el.dataset.mid);
+            if (!unread.isUnread(tid, id)) continue;
+            const r = el.getBoundingClientRect();
+            const shown = Math.min(r.bottom, v.bottom) - Math.max(r.top, v.top);
+            if (shown >= Math.min(r.height, v.height) / 2) unread.read(tid, id);
+        }
+    };
+
+    // Щелчок по числу на табе: при показе треда — сразу к первому непрочитанному, в том же обновлении и до отметки
+    // прочитанного (иначе лента встала бы вниз и отметила то, что там, ещё не нарисовав).
+    jumpToUnread() { this._jump = true; this._stick = false; }
+
+    _scrollToFirstUnread() {
+        const tid = this.props.threadId || '', sc = this._scroll;
+        const el = [...sc.querySelectorAll('[data-mid]')].find(e => unread.isUnread(tid, Number(e.dataset.mid)));
+        if (el) sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+        else { this._stick = true; sc.scrollTop = sc.scrollHeight; }
+    }
 
     async _fetchHistory() {
         let events = [];
@@ -293,7 +326,10 @@ export class ChatDialog extends Component {
         }
         for (const e of events || []) {
             if (e.id != null && e.id > this._lastSeenId) this._lastSeenId = e.id;
+            if (e.method === 'send_message' && e.final !== false) unread.loaded(this.props.threadId || '', e.id);
         }
+        // Сервер отдаёт хвост истории: непрочитанные старше него в ленте не покажутся — снимаем, иначе число зависнет.
+        if (events?.[0]?.id != null) unread.readBefore(this.props.threadId || '', events[0].id);
         this.setState(prev => ({
             ...(events || []).reduce((s, e) => this._reduce(s, e), prev),
             ready: true,
@@ -303,6 +339,8 @@ export class ChatDialog extends Component {
     componentDidUpdate() {
         // Honor the sticky-bottom flag — proximity is recomputed only on user scroll
         if (this._stick && this._scroll) this._scroll.scrollTop = this._scroll.scrollHeight;
+        if (this._jump && this._scroll?.getClientRects().length) { this._jump = false; this._scrollToFirstUnread(); }
+        this._markRead();
         if (this.state.ready && this._pending?.length)
             for (const ev of this._pending.splice(0)) this.handleEvent(ev);
     }    
@@ -390,10 +428,10 @@ export class ChatDialog extends Component {
         if (sk && state.streams[sk] != null) {
             const idx = state.streams[sk];
             const messages = state.messages.slice();
-            messages[idx] = { ...messages[idx], text: ev.text, final: ev.final };
+            messages[idx] = { ...messages[idx], text: ev.text, final: ev.final, id: ev.id };
             return { ...state, messages };
         }
-        const messages = [...state.messages, { ...base, text: ev.text, stream_id: ev.stream_id, final: ev.final }];
+        const messages = [...state.messages, { ...base, text: ev.text, stream_id: ev.stream_id, final: ev.final, id: ev.id }];
         if (sk) {
             return { ...state, messages, streams: { ...state.streams, [sk]: messages.length - 1 } };
         }
@@ -408,6 +446,7 @@ export class ChatDialog extends Component {
         const el = this._scroll;
         if (!el) return;
         this._stick = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+        this._markRead();
     };
 
     _onInput = (e) => {
@@ -735,7 +774,7 @@ export class ChatDialog extends Component {
                                 </div>
                             `;
                             return html`
-                                <div class="${cl.msg} ${m.role}"
+                                <div class="${cl.msg} ${m.role}" data-mid=${m.role === 'assistant' ? m.id : undefined}
                                      dangerouslySetInnerHTML=${{__html: mdToHtml(m.text)}}></div>
                             `;
                         }
