@@ -141,6 +141,16 @@ class TestStatic:
         assert "hello-static" in r.text
         assert r.headers["content-type"].startswith("text/html")
 
+    async def test_media_served_with_playable_type(self, dash, http_client):
+        # text/plain на бинарнике браузер скачивает вместо проигрывания.
+        for name, mime in (("clip.mp4", "video/mp4"), ("note.md", "text/plain")):
+            with open(os.path.join(dash["web_dir"], name), "wb") as f:
+                f.write(bytes(8))
+            r = await http_client.get(f"{dash['base']}/~/workspace/web/{name}")
+            assert r.status_code == 200
+            assert r.headers["content-type"].startswith(mime)
+            assert "content-disposition" not in r.headers
+
     async def test_serves_json(self, dash, http_client):
         with open(os.path.join(dash["web_dir"], "static_data.json"), "w", encoding="utf-8") as f:
             f.write('{"x": 1}')

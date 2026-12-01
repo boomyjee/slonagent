@@ -1,4 +1,4 @@
-import asyncio, logging, os, re
+import asyncio, logging, mimetypes, os, re
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -195,6 +195,11 @@ class DashboardFork(WebFork):
         if request.method != "GET":
             return Response("Method not allowed", status_code=405)
         mime = self._MIME.get(path.suffix.lstrip("."), "text/plain")
+        # Медиа отдаём с настоящим типом: бинарник под text/plain браузер не играет, а скачивает.
+        # Остальное по-прежнему text/plain — .md/.csv с «родным» типом тоже ушли бы в загрузку.
+        guessed = mimetypes.guess_type(path.name)[0] or ""
+        if path.suffix.lstrip(".") not in self._MIME and guessed.startswith(("video/", "audio/", "image/")):
+            mime = guessed
         headers = {"Cache-Control": "no-store"} if path.suffix.lstrip(".") in self._MIME else {}
         # для html тянем кодировку из meta
         if mime == "text/html":
