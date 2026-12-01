@@ -18,7 +18,7 @@ Sandbox сканирует папку перед каждым вызовом —
 | Класс                | Префикс       |
 |----------------------|---------------|
 | `WeatherSkill`       | `weather`     |
-| `CodingModeSkill`    | `codingmode`  |
+| `ClaudeCodeSkill`    | `claudecode`  |
 | `EditorProvider`     | `editor`      |
 
 Полное имя тула изнутри контейнера: `{префикс}_{метод}`. Снаружи LLM

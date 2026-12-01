@@ -35,8 +35,7 @@ class ClaudeCodeSkill(Skill):
         # Хост-ФС/шелл клоду не даём — их подменяют наши MCP-обёртки над
         # SandboxSkill: клод видит их как mcp__slon__exec / read / write /
         # replace / grep / glob. Свой инстанс SandboxSkill для subagent'а
-        # (skill хранит ссылку на agent), своя песочница — паттерн как в
-        # coding mode.
+        # (skill хранит ссылку на agent), своя песочница.
         sub = await self.agent.spawn_subagent(
             "claude_code",
             skills=[SandboxSkill(workspace_dir=sandbox.workspace_dir), ConfigSkill()],

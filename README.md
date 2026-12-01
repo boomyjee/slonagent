@@ -189,7 +189,6 @@ Python-скрипты в `/workspace/tools/` автоматически стан
 | Скилл | Что делает |
 |---|---|
 | `SandboxSkill` | Работа с кодом в Podman-контейнере: exec, read, edit, write, grep, glob |
-| `CodingSkill` | Системный промпт и воркфлоу для кодинг-режима в sandbox |
 | `WebSkill` | Поиск в интернете (Brave Search) и скачивание веб-страниц |
 | `NanoBananaSkill` | Генерация и редактирование изображений через Gemini Imagen |
 | `CronSkill` | Планировщик: одноразовые и повторяющиеся задачи (hourly/daily/weekly) |
