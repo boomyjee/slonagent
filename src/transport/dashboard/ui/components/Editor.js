@@ -36,6 +36,49 @@ function mediaKind(path) {
     return null;
 }
 
+// Картинка во вкладке: колесо зумит в точку под курсором, перетаскивание двигает.
+// Масштаб 1 — «вписана в панель», ниже не опускаемся; двойной клик возвращает к нему.
+class ImageView extends Component {
+    state = { scale: 1, x: 0, y: 0 };
+
+    _onWheel = e => {
+        e.preventDefault();
+        const box = this._el.getBoundingClientRect();
+        const cx = e.clientX - box.left - box.width / 2;
+        const cy = e.clientY - box.top - box.height / 2;
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        this.setState(({ scale, x, y }) => {
+            const next = Math.min(40, Math.max(1, scale * factor));
+            if (next === 1) return { scale: 1, x: 0, y: 0 };
+            const k = next / scale;
+            return { scale: next, x: cx - (cx - x) * k, y: cy - (cy - y) * k };
+        });
+    };
+
+    _onPointerDown = e => {
+        if (e.button !== 0) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        this._grab = { x: e.clientX - this.state.x, y: e.clientY - this.state.y };
+    };
+
+    _onPointerMove = e => {
+        if (this._grab) this.setState({ x: e.clientX - this._grab.x, y: e.clientY - this._grab.y });
+    };
+
+    _onPointerUp = () => { this._grab = null; };
+
+    render({ src }, { scale, x, y }) {
+        return html`<div class=${cl.imageView} ref=${el => this._el = el}
+                         onWheel=${this._onWheel} onPointerDown=${this._onPointerDown}
+                         onPointerMove=${this._onPointerMove} onPointerUp=${this._onPointerUp}
+                         onPointerCancel=${this._onPointerUp}
+                         onDblClick=${() => this.setState({ scale: 1, x: 0, y: 0 })}>
+            <img src=${src} draggable=${false}
+                 style=${{ transform: `translate(${x}px, ${y}px) scale(${scale})` }} />
+        </div>`;
+    }
+}
+
 let monacoPromise = null;
 export function loadMonaco() {
     if (monacoPromise) return monacoPromise;
@@ -343,7 +386,7 @@ export class Editor extends Component {
             <div class=${cl.monacoWrap} style=${{display: showMonaco ? 'block' : 'none'}}
                  ref=${el => this._el = el}></div>
             ${mediaPath && html`<div class=${cl.media}>
-                ${kind === 'image' && html`<img src=${src} />`}
+                ${kind === 'image' && html`<${ImageView} key=${mediaPath} src=${src} />`}
                 ${kind === 'video' && html`<video controls src=${src}></video>`}
                 ${kind === 'audio' && html`<audio controls src=${src}></audio>`}
             </div>`}
@@ -362,4 +405,10 @@ cl.media = css`
   overflow: auto; background: var(--bg); padding: 16px;
   & img, & video { max-width: 100%; max-height: 100%; object-fit: contain; }
   & audio { width: 80%; }
+`;
+cl.imageView = css`
+  flex: 1; align-self: stretch; min-width: 0; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  cursor: grab; touch-action: none; user-select: none;
+  &:active { cursor: grabbing; }
 `;
