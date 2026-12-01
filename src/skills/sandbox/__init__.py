@@ -6,6 +6,7 @@ from agent import Skill, tool
 from src.skills.sandbox import script_tools
 
 _SHELL_LOG_DIR = "/tmp/_sandbox_shells"
+_BACKGROUND_TIMEOUT = 900  # секунд, если агент не задал свой
 
 
 class SandboxSkill(Skill):
@@ -36,6 +37,8 @@ class SandboxSkill(Skill):
         # Сериализует пересоздание контейнера: параллельные tool-call'ы иначе
         # делают два `run --name X` подряд → второй падает "name already in use".
         self._ensure_lock = asyncio.Lock()
+        # shell_id → задача, ждущая завершения фоновой команды (см. _watch_shell).
+        self._shell_watchers: dict[str, asyncio.Task] = {}
 
     async def start(self):
         if self.agent.agent_dir is None:
@@ -250,6 +253,9 @@ class SandboxSkill(Skill):
         return r
 
     def stop(self):
+        # Контейнер удаляем сами — о гибели фоновых команд агенту сообщать не нужно.
+        for watcher in self._shell_watchers.values():
+            watcher.cancel()
         # `-t 0` пропускает 10-секундное ожидание SIGTERM. Контейнер крутит
         # `sleep infinity` — терять там нечего, можно сразу SIGKILL.
         subprocess.run([self.runtime, "rm", "-f", "-t", "0", self.container_name], capture_output=True)
@@ -510,13 +516,16 @@ class SandboxSkill(Skill):
         "Выполнить команду внутри Docker-контейнера. "
         "Всегда доступна директория /workspace. "
         "Папки хост-машины монтируются по WSL-схеме: C:\\\\foo → /mnt/c/foo. "
-        "background=true для долгоживущих процессов (сервер, watcher) — вернёт shell_id, "
-        "читать вывод через sandbox_read_shell, убивать через sandbox_kill_shell."
+        "background=true для долгих команд (сборка, рендер на 5-10 минут) и долгоживущих процессов "
+        "(сервер, watcher — им timeout=0) — "
+        "вернёт shell_id сразу. Когда команда завершится, придёт сообщение с кодом возврата и "
+        "хвостом вывода — опрашивать не нужно. Вывод по ходу — sandbox_read_shell, "
+        "убить — sandbox_kill_shell."
     )
     async def exec(
         self,
         command: Annotated[str, "Строка команды для выполнения (bash/sh синтаксис)."],
-        timeout: Annotated[int, "Таймаут в секундах (по умолчанию 120). Игнорируется в background-режиме."] = None,
+        timeout: Annotated[int, "Таймаут в секундах: по умолчанию 120, в background-режиме 900. По истечении команда убивается. В background-режиме 0 — без ограничения (сервер, watcher)."] = None,
         workdir: Annotated[str, "Рабочая директория внутри контейнера (по умолчанию /workspace)."] = "/workspace",
         background: Annotated[bool, "Запустить в фоне и сразу вернуть shell_id."] = False,
     ):
@@ -525,46 +534,38 @@ class SandboxSkill(Skill):
         except Exception as e:
             return {"error": f"Не удалось запустить контейнер: {e}"}
 
-        if background:
-            # mv после запуска: nohup пишет в .tmp лог, мы переименовываем в {pid}.log
-            # (mv в пределах одной FS не закрывает open fd — процесс продолжает писать
-            # в тот же inode по новому имени).
-            # ВАЖНО: TMP=... должен быть отдельным statement'ом до `&`, иначе
-            # `&&` цепляется к `&` и присваивание уезжает в фоновый сабшелл.
-            wrapped = (
-                f"mkdir -p {_SHELL_LOG_DIR}; "
-                f"TMP={_SHELL_LOG_DIR}/.tmp.$$.log; "
-                f"nohup bash -lc {shlex.quote(command)} > $TMP 2>&1 & "
-                f"PID=$!; "
-                f"mv $TMP {_SHELL_LOG_DIR}/$PID.log; "
-                f"echo $PID"
-            )
-            docker_cmd = [self.runtime, "exec", "-e", "PYTHONPATH=/slonagent", "-w", workdir,
-                          self.container_name, "bash", "-lc", wrapped]
-            logging.info("[exec] background: %s", command)
-            try:
-                proc = await self._run(docker_cmd, capture_output=True, text=True,
-                                       encoding="utf-8", errors="replace", timeout=10)
-            except Exception as e:
-                return {"error": f"Не удалось запустить фоновый процесс: {e}"}
-            pid = proc.stdout.strip()
-            if not pid.isdigit():
-                return {"error": f"Не удалось получить pid: {proc.stdout!r} / {proc.stderr!r}"}
-            return self._deliver_recreate_notice({
-                "shell_id": f"sh_{pid}", "pid": int(pid),
-                "log": f"{_SHELL_LOG_DIR}/{pid}.log",
-            })
-
+        # Маркер в env'е процесса: по нему находим команду и всё её дерево внутри
+        # контейнера — чтобы прибить на cancel/таймауте, а у фоновой ещё и читать
+        # liveness. У фоновой маркер и есть shell_id.
         if timeout is None:
-            timeout = self.default_timeout
-        # Маркер в env'е процесса — чтоб на cancel найти и прибить нашу команду
-        # внутри контейнера (см. except CancelledError ниже).
-        marker = f"slon_exec_{base64.b32encode(os.urandom(6)).decode().rstrip('=').lower()}"
+            timeout = _BACKGROUND_TIMEOUT if background else self.default_timeout
+        token = base64.b32encode(os.urandom(6)).decode().rstrip("=").lower()
+        marker = f"sh_{token}" if background else f"slon_exec_{token}"
+        script = command
+        if background:
+            log_path = f"{_SHELL_LOG_DIR}/{marker}.log"
+            # Таймаут вшит в саму команду (coreutils timeout, 0 = без ограничения):
+            # она умрёт в срок, даже если слон к тому времени не работает. timeout
+            # убивает всю свою группу процессов, обёртка остаётся записать код 124.
+            timeout = max(int(timeout), 0)
+            script = (
+                f"mkdir -p {_SHELL_LOG_DIR}; "
+                f"timeout -k 5 {timeout} bash -lc {shlex.quote(command)} > {log_path} 2>&1; "
+                f"code=$?; echo $code > {_SHELL_LOG_DIR}/{marker}.exit; exit $code"
+            )
         docker_cmd = [
             self.runtime, "exec", "-e", "PYTHONPATH=/slonagent",
             "-e", f"_SLON_MARKER={marker}", "-w", workdir, self.container_name,
-            "bash", "-lc", command,
+            "bash", "-lc", script,
         ]
+
+        if background:
+            # Тот же podman exec, что у обычной команды, только дожидается его не тул,
+            # а _watch_shell.
+            logging.info("[exec] background %s: %s", marker, command)
+            self._shell_watchers[marker] = asyncio.create_task(self._watch_shell(marker, command, timeout, docker_cmd))
+            return self._deliver_recreate_notice({"shell_id": marker, "log": log_path})
+
         logging.info("[exec] Запуск команды: %s", command)
 
         try:
@@ -580,17 +581,10 @@ class SandboxSkill(Skill):
         except (subprocess.TimeoutExpired, asyncio.CancelledError) as e:
             # _run грохнул хостовый podman exec, но команда внутри контейнера
             # осиротела (namespace-изоляция, без TTY signals не пробрасываются).
-            # Добиваем её через /proc/*/environ — pgrep/pkill в slim-образе нет.
-            kill_script = (
-                f"for d in /proc/[0-9]*; do "
-                f"  if grep -aqz '_SLON_MARKER={marker}' $d/environ 2>/dev/null; then "
-                f"    kill -9 $(basename $d) 2>/dev/null; "
-                f"  fi; "
-                f"done"
-            )
             with suppress(Exception):
                 await self._run(
-                    [self.runtime, "exec", self.container_name, "sh", "-c", kill_script],
+                    [self.runtime, "exec", self.container_name, "sh", "-c",
+                     self._for_marked(marker, "kill -9 $(basename $d) 2>/dev/null")],
                     timeout=5,
                 )
             if isinstance(e, asyncio.CancelledError):
@@ -621,27 +615,59 @@ class SandboxSkill(Skill):
             {**res, "stdout": stdout, "stderr": stderr, "exit_code": proc.returncode}
         )
 
-    @tool("Прочитать накопленный вывод фонового процесса по shell_id из exec(background=true). "
-          "Возвращает {output, alive, lines_total}.")
+    @staticmethod
+    def _for_marked(marker: str, action: str) -> str:
+        """sh-цикл: выполнить action для каждого процесса контейнера с нашим маркером
+        в env'е ($d — его /proc/<pid>). pgrep/pkill в slim-образе нет. У зомби environ
+        пустой, так что они не попадают."""
+        return (
+            f"for d in /proc/[0-9]*; do "
+            f"if grep -aqz '_SLON_MARKER={marker}' $d/environ 2>/dev/null; then {action}; fi; "
+            f"done"
+        )
+
+    async def _watch_shell(self, shell_id: str, command: str, timeout: int, docker_cmd: list):
+        """Дожидается фоновой команды и сообщает агенту о завершении — тем же путём,
+        что cron. Отмена задачи (kill_shell, stop) сообщение не шлёт."""
+        try:
+            proc = await self._run(docker_cmd, capture_output=True)
+            tail = await self._run(
+                [self.runtime, "exec", self.container_name, "tail", "-n", "30", f"{_SHELL_LOG_DIR}/{shell_id}.log"],
+                capture_output=True, timeout=10,
+            )
+            logging.info("[exec] background %s: exit_code=%d", shell_id, proc.returncode)
+            outcome = "завершилась"
+            if timeout and proc.returncode == 124:
+                outcome = f"убита по таймауту {timeout} с"
+            text = (
+                f"⚙️ Фоновая команда {shell_id} {outcome}, exit_code={proc.returncode}: {command}\n\n"
+                f"{(tail.stdout or proc.stderr)[-4000:]}"
+            )
+            await self.agent.transport.inject_message(text)
+            await self.agent.process_message([{"type": "text", "text": text}])
+        except Exception as e:
+            logging.warning("[exec] background %s: не удалось сообщить о завершении: %s", shell_id, e, exc_info=True)
+        finally:
+            self._shell_watchers.pop(shell_id, None)
+
+    @tool("Прочитать накопленный вывод фоновой команды по shell_id из exec(background=true). "
+          "Возвращает {output, alive, exit_code, lines_total}; exit_code — null, пока команда "
+          "работает или если её убили.")
     async def read_shell(
         self,
         shell_id: Annotated[str, "shell_id из exec(background=true)."],
         offset: Annotated[int, "С какой строки читать (1-based, по умолчанию 1)."] = 1,
         limit: Annotated[int, "Максимум строк (по умолчанию 500)."] = 500,
     ):
-        if not shell_id.startswith("sh_") or not shell_id[3:].isdigit():
+        if not re.fullmatch(r"sh_[a-z2-7]+", shell_id):
             return {"error": f"Невалидный shell_id: {shell_id}"}
-        pid = shell_id[3:]
-        log_path = f"{_SHELL_LOG_DIR}/{pid}.log"
-        # Liveness: процесс жив только если /proc/$PID существует И состояние не Z (zombie).
-        # `kill -0` возвращает success на zombie'ах, поэтому отдельно проверяем State.
+        log_path = f"{_SHELL_LOG_DIR}/{shell_id}.log"
         cmd = (
-            f"P={shlex.quote(pid)}; F={shlex.quote(log_path)}; "
-            f"if [ ! -f \"$F\" ]; then echo __NOLOG__; exit 0; fi; "
-            f"echo __TOTAL__$(wc -l < \"$F\"); "
-            f"sed -n {int(offset)},{int(offset)+int(limit)-1}p \"$F\"; "
-            f"if [ -e /proc/$P/status ] && [ \"$(awk '/^State:/ {{print $2}}' /proc/$P/status 2>/dev/null)\" != Z ]; then "
-            f"echo __ALIVE__1; else echo __ALIVE__0; fi"
+            f"if [ ! -f {log_path} ]; then echo __NOLOG__; exit 0; fi; "
+            f"echo __TOTAL__$(wc -l < {log_path}); "
+            f"sed -n {int(offset)},{int(offset)+int(limit)-1}p {log_path}; "
+            f"echo __EXIT__$(cat {_SHELL_LOG_DIR}/{shell_id}.exit 2>/dev/null); "
+            + self._for_marked(shell_id, "echo __ALIVE__; break")
         )
         proc = await self._run(
             [self.runtime, "exec", self.container_name, "bash", "-lc", cmd],
@@ -649,32 +675,44 @@ class SandboxSkill(Skill):
         )
         out = proc.stdout
         if "__NOLOG__" in out:
+            if shell_id in self._shell_watchers:    # запущена, но ещё не успела стартовать
+                return {"output": "", "alive": True, "exit_code": None, "lines_total": 0, "offset": offset}
             return {"error": f"Лог не найден: {log_path}"}
         total = 0
         alive = False
+        exit_code = None
         lines = []
         for line in out.splitlines():
             if line.startswith("__TOTAL__"):
                 try: total = int(line[9:])
                 except ValueError: pass
-            elif line.startswith("__ALIVE__"):
-                alive = line.endswith("1")
+            elif line.startswith("__EXIT__"):
+                exit_code = int(line[8:]) if line[8:].isdigit() else None
+            elif line == "__ALIVE__":
+                alive = True
             else:
                 lines.append(line)
-        return {"output": "\n".join(lines), "alive": alive, "lines_total": total, "offset": offset}
+        return {"output": "\n".join(lines), "alive": alive, "exit_code": exit_code,
+                "lines_total": total, "offset": offset}
 
-    @tool("Прибить фоновый процесс по shell_id. SIGTERM, через 0.5с SIGKILL если выжил.")
+    @tool("Прибить фоновую команду по shell_id вместе с её дочерними процессами. "
+          "SIGTERM, через 0.5с SIGKILL выжившим. Сообщение о завершении не придёт.")
     async def kill_shell(
         self,
         shell_id: Annotated[str, "shell_id из exec(background=true)."],
     ):
-        if not shell_id.startswith("sh_") or not shell_id[3:].isdigit():
+        if not re.fullmatch(r"sh_[a-z2-7]+", shell_id):
             return {"error": f"Невалидный shell_id: {shell_id}"}
-        pid = shell_id[3:]
-        cmd = f"kill -TERM {pid} 2>/dev/null; sleep 0.5; kill -KILL {pid} 2>/dev/null; true"
+        watcher = self._shell_watchers.pop(shell_id, None)
+        if watcher:
+            watcher.cancel()
+        cmd = (
+            self._for_marked(shell_id, "kill -TERM $(basename $d) 2>/dev/null") + "; sleep 0.5; "
+            + self._for_marked(shell_id, "kill -KILL $(basename $d) 2>/dev/null")
+        )
         await self._run([self.runtime, "exec", self.container_name, "bash", "-lc", cmd],
                         capture_output=True, text=True, timeout=10)
-        return {"status": "killed", "pid": int(pid)}
+        return {"status": "killed"}
 
     _IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp"}
     _IMAGE_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",

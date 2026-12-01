@@ -739,45 +739,103 @@ class TestMultiEdit:
 
 # ─── Background shell ─────────────────────────────────────────────────────────
 
+async def _completion_message(agent, shell_id: str, timeout: float = 20) -> str:
+    """Ждёт в очереди агента сообщение о завершении фоновой команды shell_id."""
+    async def find():
+        while True:
+            content_parts, _, _ = await agent._message_queue.get()
+            if shell_id in content_parts[0]["text"]:
+                return content_parts[0]["text"]
+    return await asyncio.wait_for(find(), timeout)
+
+
+async def _read_until(sb, shell_id: str, ready, timeout: float = 20) -> dict:
+    """Опрашивает read_shell, пока ready(результат) не станет истинным: podman exec
+    стартует не мгновенно, фиксированная пауза давала бы флаки."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        rs = await sb.read_shell(shell_id=shell_id)
+        if ready(rs) or asyncio.get_running_loop().time() > deadline:
+            return rs
+        await asyncio.sleep(0.2)
+
+
 @pytest.mark.asyncio(loop_scope="session")
 class TestBackgroundShell:
     """Тесты не меняют config — переиспользуют один контейнер на сессию."""
 
     async def test_background_runs_and_kill(self, shared_sandbox):
-        _, sb, _ = shared_sandbox
+        agent, sb, _ = shared_sandbox
         # Долгоиграющий цикл который шлёт строки в stdout каждые 0.2с.
-        cmd = "for i in $(seq 1 50); do echo line-$i; sleep 0.2; done"
+        cmd = "for i in $(seq 1 300); do echo line-$i; sleep 0.2; done"
         r = await sb.exec(command=cmd, background=True)
         assert "shell_id" in r, r
-        assert r["pid"] > 0
         sid = r["shell_id"]
 
-        # Дать процессу выдать пару строк.
-        await asyncio.sleep(0.6)
-
-        rs = await sb.read_shell(shell_id=sid)
-        assert "output" in rs, rs
-        assert "line-1" in rs["output"]
+        rs = await _read_until(sb, sid, lambda rs: "line-1" in rs.get("output", ""))
+        assert "line-1" in rs["output"], rs
         assert rs["alive"] is True
+        assert rs["exit_code"] is None
 
-        # Прибиваем.
         rk = await sb.kill_shell(shell_id=sid)
         assert rk["status"] == "killed"
 
-        await asyncio.sleep(0.3)
         rs2 = await sb.read_shell(shell_id=sid)
         assert rs2["alive"] is False
+        assert rs2["exit_code"] is None     # убитая команда кода возврата не оставляет
 
-    async def test_completed_process_marked_dead(self, shared_sandbox):
-        _, sb, _ = shared_sandbox
-        r = await sb.exec(command="echo hello-bg && sleep 0.3", background=True)
-        assert "shell_id" in r
-        sid = r["shell_id"]
-        # Wait for it to exit.
+        # Убитая команда о завершении не сообщает.
         await asyncio.sleep(1.0)
+        while not agent._message_queue.empty():
+            content_parts, _, _ = agent._message_queue.get_nowait()
+            assert sid not in content_parts[0]["text"]
+
+    async def test_kill_takes_child_processes(self, shared_sandbox):
+        _, sb, _ = shared_sandbox
+        r = await sb.exec(command="sleep 300 & sleep 300 & echo started; wait", background=True)
+        sid = r["shell_id"]
+        rs = await _read_until(sb, sid, lambda rs: "started" in rs.get("output", ""))
+        assert rs["alive"] is True, rs
+
+        await sb.kill_shell(shell_id=sid)
+        # alive смотрит на все процессы с маркером команды — дочерние sleep тоже.
+        assert (await sb.read_shell(shell_id=sid))["alive"] is False
+
+    async def test_completion_message_with_exit_code(self, shared_sandbox):
+        agent, sb, _ = shared_sandbox
+        r = await sb.exec(command="echo hello-bg; sleep 0.3; exit 3", background=True)
+        sid = r["shell_id"]
+
+        text = await _completion_message(agent, sid)
+        assert "exit_code=3" in text
+        assert "hello-bg" in text
+
         rs = await sb.read_shell(shell_id=sid)
         assert "hello-bg" in rs["output"]
         assert rs["alive"] is False
+        assert rs["exit_code"] == 3
+
+    async def test_timeout_kills_command_and_children(self, shared_sandbox):
+        agent, sb, _ = shared_sandbox
+        r = await sb.exec(command="sleep 300 & echo started; sleep 300", background=True, timeout=2)
+        sid = r["shell_id"]
+
+        text = await _completion_message(agent, sid)
+        assert "убита по таймауту 2 с" in text
+        assert "exit_code=124" in text
+        assert "started" in text
+
+        rs = await sb.read_shell(shell_id=sid)
+        assert rs["alive"] is False     # и дочерний sleep тоже
+        assert rs["exit_code"] == 124
+
+    async def test_zero_timeout_means_no_limit(self, shared_sandbox):
+        _, sb, _ = shared_sandbox
+        r = await sb.exec(command="echo up; sleep 300", background=True, timeout=0)
+        sid = r["shell_id"]
+        rs = await _read_until(sb, sid, lambda rs: "up" in rs.get("output", ""))
+        assert rs["alive"] is True, rs
+        await sb.kill_shell(shell_id=sid)
 
     async def test_invalid_shell_id(self, shared_sandbox):
         _, sb, _ = shared_sandbox
