@@ -151,6 +151,21 @@ class TestStatic:
             assert r.headers["content-type"].startswith(mime)
             assert "content-disposition" not in r.headers
 
+    async def test_unchanged_file_answers_304(self, dash, http_client):
+        # Свои маршруты, не StaticFiles: проверку кэша браузера делаем сами — и для песочницы, и для uploads.
+        fork = dash["transport"].fork
+        with open(os.path.join(dash["web_dir"], "pic.png"), "wb") as f:
+            f.write(bytes(8))
+        with open(os.path.join(fork.uploads_dir, "pic.png"), "wb") as f:
+            f.write(bytes(8))
+        for url in (f"{dash['base']}/~/workspace/web/pic.png", f"{dash['base']}/uploads/pic.png"):
+            first = await http_client.get(url)
+            assert first.status_code == 200 and len(first.content) == 8
+            cached = await http_client.get(url, headers={"If-None-Match": first.headers["etag"]})
+            assert cached.status_code == 304 and cached.content == b""
+            stale = await http_client.get(url, headers={"If-None-Match": '"other"'})
+            assert stale.status_code == 200 and len(stale.content) == 8
+
     async def test_serves_json(self, dash, http_client):
         with open(os.path.join(dash["web_dir"], "static_data.json"), "w", encoding="utf-8") as f:
             f.write('{"x": 1}')

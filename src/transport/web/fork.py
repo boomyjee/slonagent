@@ -4,10 +4,12 @@
 
 import asyncio, base64, glob, heapq, inspect, json, logging, mimetypes, os, re, shutil, time, uuid
 from collections import deque
+from email.utils import parsedate
 from pathlib import Path
 
 from fastapi import Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.staticfiles import NotModifiedResponse
 
 from agent import Agent
 from src.transport.web.server import WebTransportServer
@@ -23,6 +25,22 @@ _WEB_FILE_RE = re.compile(r"^WEB(?:_(.+))?\.json$")
 # цифры с точкой). Без '/'/'\\' — защита _history_path от traversal.
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
 _HISTORY_TAIL = 100
+
+def file_response(path, request: Request, **kw):
+    """FileResponse с ответом 304, если у браузера уже есть этот файл (If-None-Match / If-Modified-Since).
+    Голый FileResponse ставит ETag, но повторный запрос не проверяет — это делает только StaticFiles,
+    а у нас свои маршруты (uploads, пути песочницы). Без этого браузер, проверяя кэш, получал файл заново целиком."""
+    resp = FileResponse(path, stat_result=os.stat(path), **kw)
+    inm = request.headers.get("if-none-match")
+    if inm:
+        if inm.strip() == "*" or resp.headers["etag"] in [x.strip().removeprefix("W/") for x in inm.split(",")]:
+            return NotModifiedResponse(resp.headers)
+        return resp
+    ims, lm = parsedate(request.headers.get("if-modified-since") or ""), parsedate(resp.headers.get("last-modified") or "")
+    if ims is not None and lm is not None and ims >= lm:
+        return NotModifiedResponse(resp.headers)
+    return resp
+
 
 class WebFork:
     """Per-agent.id fork: shared HTTP routes, ws clients, replay buffers,
@@ -138,12 +156,12 @@ class WebFork:
             return full
         return None
 
-    async def _serve_upload(self, filename: str):
+    async def _serve_upload(self, filename: str, request: Request):
         path = self.safe_path(self.uploads_dir, filename)
         if path is None or not os.path.isfile(path):
             return PlainTextResponse("Not found", status_code=404)
         mime, _ = mimetypes.guess_type(path)
-        return FileResponse(path, media_type=mime or "application/octet-stream")
+        return file_response(path, request, media_type=mime or "application/octet-stream")
 
     async def _api_history(self, thread_id: str = ""):
         return JSONResponse({"events": self._load_history_tail(thread_id)})

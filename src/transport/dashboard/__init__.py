@@ -3,12 +3,13 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from fastapi import Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 
 from typing import Annotated
 
 from agent import Skill, tool
 from src.transport.web import WebTransport, WebFork
+from src.transport.web.fork import file_response
 from src.transport.dashboard.files import FilesAPI
 from src.transport.dashboard.git import GitAPI
 from src.transport.dashboard.sandbox_proxy import SandboxProxy
@@ -208,7 +209,7 @@ class DashboardFork(WebFork):
             charset = m.group(1).decode("ascii", errors="ignore") if m else None
             headers["Content-Type"] = f"text/html; charset={charset}" if charset else "text/html"
             return Response(data, headers=headers)
-        return FileResponse(path, media_type=mime, headers=headers)
+        return file_response(path, request, media_type=mime, headers=headers)
 
     async def _web_hook(self, request: Request):
         body = (await request.body()).decode()

@@ -22,6 +22,8 @@ from fastapi import Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
+from src.transport.web.fork import file_response
+
 
 class FilesAPI:
     def __init__(self, fork):
@@ -115,7 +117,7 @@ class FilesAPI:
         except Exception as e:
             return JSONResponse({"error": str(e)}, 500)
 
-    async def read_raw(self, root: str = Query(""), path: str = Query(...)):
+    async def read_raw(self, request: Request, root: str = Query(""), path: str = Query(...)):
         """Stream raw bytes — for images/videos rendered directly by the
         browser. Mime is guessed from extension."""
         host = self.resolve(root, path)
@@ -124,7 +126,7 @@ class FilesAPI:
         if not os.path.isfile(host):
             return JSONResponse({"error": f"Not a file: {path}"}, 400)
         mime, _ = mimetypes.guess_type(host)
-        return FileResponse(host, media_type=mime or "application/octet-stream")
+        return file_response(host, request, media_type=mime or "application/octet-stream")
 
     _ZIP_MAX_BYTES = 500 * 1024 * 1024  # 500MB суммарный размер
     _ZIP_MAX_FILES = 100_000             # защита от миллионов мелочи
