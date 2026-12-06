@@ -166,6 +166,15 @@ class TestStatic:
             stale = await http_client.get(url, headers={"If-None-Match": '"other"'})
             assert stale.status_code == 200 and len(stale.content) == 8
 
+    async def test_origins_without_tunnel(self, dash, http_client):
+        r = await http_client.get(f"{dash['base']}/api/origins")
+        assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": None}
+
+    async def test_origins_with_tunnel(self, dash, http_client):
+        WebTransportServer._tunnel_url = "https://web-abc.example.test:8443"
+        r = await http_client.get(f"{dash['base']}/api/origins")
+        assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": "https://web-abc.example.test:8443"}
+
     async def test_serves_json(self, dash, http_client):
         with open(os.path.join(dash["web_dir"], "static_data.json"), "w", encoding="utf-8") as f:
             f.write('{"x": 1}')

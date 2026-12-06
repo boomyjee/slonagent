@@ -33,8 +33,7 @@ export class WebView extends Component {
         } catch (_) {}
     };
 
-    render({ url, is_local }) {
-        if (is_local) url = location.origin + new URL(url).pathname;
+    render({ url }) {
         this._url = url;
         // Same-origin URLs (workspace files, /~/...) — наши, sandbox мешает:
         // ломает <a target="..."> между вложенными фреймами (frameset-сайты

@@ -96,7 +96,20 @@ class App extends Component {
             e.preventDefault();
             this._openUrl(href);
         });
+        // Наши адреса: дома (local) и через туннель (external) — см. _toOrigin
+        this._origins = { local: location.origin, external: null };
+        api('api/origins').then(d => { if (d?.local) this._origins = d; }).catch(() => {});
     }
+
+    // Ссылка на наш сервер (любой из наших адресов) -> тот же путь через origin; чужие ссылки — как есть.
+    // Открытие — через адрес, на котором открыт дашборд; «Copy URL» — через внешний.
+    _toOrigin = (url, origin) => {
+        try {
+            const u = new URL(url, location.href), o = this._origins;
+            if (origin && [location.origin, o.local, o.external].includes(u.origin)) return origin + u.pathname + u.search + u.hash;
+        } catch (_) {}
+        return url;
+    };
 
     _setMobileView = (v) => {
         persist.set('dashboard.mobileView', v);
@@ -106,7 +119,7 @@ class App extends Component {
     componentDidUpdate(_, prev) {
         if (prev.tabs !== this.state.tabs || prev.activeTab !== this.state.activeTab) {
             const key = this.state.rootKey;  // '' is fine — saves under "tabs:" / "activeTab:"
-            const tabs = this.state.tabs.filter(t => t.id !== 'logs').map(t => ({ id: t.id, label: t.label, is_local: t.is_local }));
+            const tabs = this.state.tabs.filter(t => t.id !== 'logs').map(t => ({ id: t.id, label: t.label }));
             persist.set(`tabs:${key}`, tabs);
             persist.set(`activeTab:${key}`, this.state.activeTab);
         }
@@ -234,14 +247,15 @@ class App extends Component {
         this._setMobileView('editor');
     };
 
-    _openUrl = (url, is_local) => {
+    _openUrl = (url) => {
+        url = this._toOrigin(url, location.origin);
         const id = `url:${url}`;
         let host;
         try { host = new URL(url).host; } catch { host = url; }
         this.setState(({ tabs }) => {
             const next = tabs.some(t => t.id === id)
                 ? tabs
-                : [...tabs, { id, is_local: is_local, label: host, tooltip: url, closable: true }];
+                : [...tabs, { id, label: host, tooltip: url, closable: true }];
             return { tabs: next, activeTab: id };
         });
         this._setMobileView('editor');
@@ -340,7 +354,7 @@ class App extends Component {
             ...(blameable ? [{ label: 'Git Blame', action: () => this._openGitBlame(tab.id, tab.label) }] : []),
             ...(isUrl ? [
                 { label: 'Refresh', action: () => this._webViews?.[tab.id]?.refresh() },
-                { label: 'Copy URL', action: () => navigator.clipboard?.writeText(tab.id.slice(4)) },
+                { label: 'Copy URL', action: () => navigator.clipboard?.writeText(this._toOrigin(tab.id.slice(4), this._origins.external)) },
             ] : []),
         ];
     };
@@ -400,7 +414,6 @@ class App extends Component {
                             <div key=${t.id} class=${cl.pane}
                                  style=${{display: activeTab === t.id ? 'flex' : 'none'}}>
                                 <${WebView} url=${t.id.slice(4)}
-                                            is_local=${t.is_local}
                                             ref=${c => { this._webViews[t.id] = c; }}
                                             onTitle=${title => this._onWebViewTitle(t.id, title)} />
                             </div>`)}

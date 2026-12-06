@@ -1,9 +1,10 @@
 import asyncio, logging, mimetypes, os, re
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from typing import Annotated
 
@@ -155,6 +156,7 @@ class DashboardFork(WebFork):
         for m in ("get", "post", "put", "patch", "delete", "options", "head"):
             self.register_route(m, "/~/{filepath:path}", self._serve_sandbox_fs)
         self.register_route("post", "/web-hook", self._web_hook)
+        self.register_route("get", "/api/origins", self._origins)
         # Reverse-tunnel proxy for ports bound inside the sandbox container.
         # Tunnel endpoint must be registered before the generic /sandbox/{port}
         # proxy so its static path wins over path-capture routing.
@@ -210,6 +212,13 @@ class DashboardFork(WebFork):
             headers["Content-Type"] = f"text/html; charset={charset}" if charset else "text/html"
             return Response(data, headers=headers)
         return file_response(path, request, media_type=mime, headers=headers)
+
+    async def _origins(self):
+        """Наши адреса: дома (local) и через туннель (external; None, если туннеля нет). Дашборд спрашивает один раз при загрузке:
+        ссылку на любой из них открывает через тот, на котором открыт сам, а «Copy URL» отдаёт внешний."""
+        origin = lambda url: "{0.scheme}://{0.netloc}".format(urlsplit(url))
+        local, external = origin(await self.get_url(force_localhost=True)), origin(await self.get_url())
+        return JSONResponse({"local": local, "external": external if external != local else None})
 
     async def _web_hook(self, request: Request):
         body = (await request.body()).decode()
