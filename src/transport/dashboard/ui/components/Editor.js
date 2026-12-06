@@ -55,17 +55,44 @@ class ImageView extends Component {
         });
     };
 
+    // Пальцы (06.12): touch-action: none глушит щипок браузера, а своего не было — на телефоне картинку было не увеличить.
+    // Два пальца — масштаб вокруг точки между ними (и сдвиг вместе с ней), один — перетаскивание, как мышью.
+    _pts = new Map();
+
+    _startGesture() {
+        const pts = [...this._pts.values()], { scale, x, y } = this.state;
+        this._grab = null; this._pinch = null;
+        if (pts.length >= 2) {
+            const box = this._el.getBoundingClientRect(), [a, b] = pts;
+            this._pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, s: scale, x, y,
+                            mx: (a.x + b.x) / 2 - box.left - box.width / 2, my: (a.y + b.y) / 2 - box.top - box.height / 2 };
+        } else if (pts.length === 1) {
+            this._grab = { x: pts[0].x - x, y: pts[0].y - y };
+        }
+    }
+
     _onPointerDown = e => {
         if (e.button !== 0) return;
-        e.currentTarget.setPointerCapture(e.pointerId);
-        this._grab = { x: e.clientX - this.state.x, y: e.clientY - this.state.y };
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+        this._pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        this._startGesture();
     };
 
     _onPointerMove = e => {
-        if (this._grab) this.setState({ x: e.clientX - this._grab.x, y: e.clientY - this._grab.y });
+        if (!this._pts.has(e.pointerId)) return;
+        this._pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const p = this._pinch;
+        if (p && this._pts.size >= 2) {
+            const [a, b] = [...this._pts.values()], box = this._el.getBoundingClientRect();
+            const s = Math.min(40, Math.max(1, p.s * Math.hypot(a.x - b.x, a.y - b.y) / p.d));
+            if (s === 1) { this.setState({ scale: 1, x: 0, y: 0 }); return; }
+            const k = s / p.s;
+            const mx = (a.x + b.x) / 2 - box.left - box.width / 2, my = (a.y + b.y) / 2 - box.top - box.height / 2;
+            this.setState({ scale: s, x: mx - (p.mx - p.x) * k, y: my - (p.my - p.y) * k });
+        } else if (this._grab) this.setState({ x: e.clientX - this._grab.x, y: e.clientY - this._grab.y });
     };
 
-    _onPointerUp = () => { this._grab = null; };
+    _onPointerUp = e => { this._pts.delete(e.pointerId); this._startGesture(); };
 
     render({ src }, { scale, x, y }) {
         return html`<div class=${cl.imageView} ref=${el => this._el = el}
