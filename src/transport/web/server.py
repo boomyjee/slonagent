@@ -46,6 +46,11 @@ def _media_ranges(app):
     return media_ranges
 
 
+def tunnel_public_url(subdomain: str, sish_domain: str) -> str:
+    """Внешний адрес туннеля — однозначно из конфига (поддомен + домен sish), известен и пока туннель лежит."""
+    return f"https://{subdomain}.{sish_domain}:8443"
+
+
 async def start_tunnel(port: int, subdomain: str, sish_domain: str, sish_port: int, sish_key: str):
     """Start SSH tunnel via sish using asyncssh. Returns (public_url, connection)."""
     import asyncssh
@@ -56,7 +61,7 @@ async def start_tunnel(port: int, subdomain: str, sish_domain: str, sish_port: i
     )
     # Force IPv4 — the v6 connect hangs for ~2s before fail
     await conn.forward_remote_port(subdomain, 80, "127.0.0.1", port)
-    url = f"https://{subdomain}.{sish_domain}:8443"
+    url = tunnel_public_url(subdomain, sish_domain)
     log.info("[tunnel] %s -> localhost:%d", url, port)
     return url, conn
 
@@ -66,6 +71,7 @@ class WebTransportServer:
     _port: int = 8765
     _password_hash: str = ""
     _tunnel_url: str | None = None
+    _tunnel_public: str | None = None   # внешний адрес из конфига — есть, даже когда туннель лежит
     _tunnel_ready: asyncio.Event | None = None
     _spawn_locks: dict[str, asyncio.Lock] = {}
     # agent-rpc токен: HMAC(_secret_seed, agent_id|password_hash). Минтится
@@ -156,6 +162,11 @@ class WebTransportServer:
         today = date.today()
         return cls._ct_eq(token, cls._make_auth_token(today)) or \
                cls._ct_eq(token, cls._make_auth_token(today - timedelta(days=1)))
+
+    @classmethod
+    def public_origin(cls) -> str | None:
+        """Внешний адрес (origin) из конфига туннеля; None, если туннель не настроен. Не зависит от того, поднят ли туннель сейчас."""
+        return cls._tunnel_public
 
     @classmethod
     async def get_url(cls, path: str = "", force_localhost: bool = False,
@@ -313,6 +324,7 @@ class WebTransportServer:
                 key = f"{platform.node()}:{os.path.abspath(sys.argv[0])}"
                 subdomain = "web-" + hashlib.sha1(key.encode()).hexdigest()[:6]
             cls._tunnel_ready = asyncio.Event()
+            cls._tunnel_public = tunnel_public_url(subdomain, sish_domain)
             async def _tunnel():
                 # Ретраи без конца: первые MAX_FAILS подряд — каждые 5 с (сетевые
                 # мерцания), дальше — раз в 5 минут. Успешный коннект сбрасывает

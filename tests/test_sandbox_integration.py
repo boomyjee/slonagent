@@ -81,6 +81,7 @@ async def _bring_up_server_for(agent) -> None:
     port = _free_port()
     WebTransportServer._app = None
     WebTransportServer._tunnel_url = None
+    WebTransportServer._tunnel_public = None
     WebTransportServer._tunnel_ready = None
     WebTransportServer._token_to_agent = {}
     WebTransportServer._secret_seed = None

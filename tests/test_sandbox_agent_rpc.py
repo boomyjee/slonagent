@@ -86,6 +86,7 @@ async def dash():
     # Reset process-wide WebTransportServer state in case prior tests touched it.
     WebTransportServer._app = None
     WebTransportServer._tunnel_url = None
+    WebTransportServer._tunnel_public = None
     WebTransportServer._tunnel_ready = None
     WebTransport._forks.clear()
     WebTransport.start({"port": port, "password_hash": "test"})

@@ -11,6 +11,7 @@ from typing import Annotated
 from agent import Skill, tool
 from src.transport.web import WebTransport, WebFork
 from src.transport.web.fork import file_response
+from src.transport.web.server import WebTransportServer
 from src.transport.dashboard.files import FilesAPI
 from src.transport.dashboard.git import GitAPI
 from src.transport.dashboard.sandbox_proxy import SandboxProxy
@@ -217,7 +218,9 @@ class DashboardFork(WebFork):
         """Наши адреса: дома (local) и через туннель (external; None, если туннеля нет). Дашборд спрашивает один раз при загрузке:
         ссылку на любой из них открывает через тот, на котором открыт сам, а «Copy URL» отдаёт внешний."""
         origin = lambda url: "{0.scheme}://{0.netloc}".format(urlsplit(url))
-        local, external = origin(await self.get_url(force_localhost=True)), origin(await self.get_url())
+        # внешний — из конфига туннеля, а не от живого подключения: если дашборд загрузили, пока туннель лежал,
+        # он иначе запоминал «внешнего нет», а ссылки дерева файлов потом приходили с внешним адресом и не заменялись (07.12)
+        local, external = origin(await self.get_url(force_localhost=True)), WebTransportServer.public_origin()
         return JSONResponse({"local": local, "external": external if external != local else None})
 
     async def _web_hook(self, request: Request):

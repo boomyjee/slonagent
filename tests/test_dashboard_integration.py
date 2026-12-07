@@ -73,6 +73,7 @@ async def dash():
     # Reset process-wide WebTransportServer state in case prior tests touched it.
     WebTransportServer._app = None
     WebTransportServer._tunnel_url = None
+    WebTransportServer._tunnel_public = None
     WebTransportServer._tunnel_ready = None
     WebTransport._forks.clear()
     WebTransport.start({"port": port, "password_hash": "test"})  # непустой — иначе auth_middleware отдаёт 503
@@ -171,9 +172,24 @@ class TestStatic:
         assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": None}
 
     async def test_origins_with_tunnel(self, dash, http_client):
+        WebTransportServer._tunnel_public = "https://web-abc.example.test:8443"
         WebTransportServer._tunnel_url = "https://web-abc.example.test:8443"
-        r = await http_client.get(f"{dash['base']}/api/origins")
-        assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": "https://web-abc.example.test:8443"}
+        try:
+            r = await http_client.get(f"{dash['base']}/api/origins")
+            assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": "https://web-abc.example.test:8443"}
+        finally:
+            WebTransportServer._tunnel_public = WebTransportServer._tunnel_url = None
+
+    async def test_origins_tunnel_down(self, dash, http_client):
+        """Туннель настроен, но сейчас лежит: внешний адрес всё равно известен (из конфига) — иначе ссылки дерева
+        файлов, пришедшие после подъёма туннеля, дашборд не узнавал как свои (07.12)."""
+        WebTransportServer._tunnel_public = "https://web-abc.example.test:8443"
+        WebTransportServer._tunnel_url = None
+        try:
+            r = await http_client.get(f"{dash['base']}/api/origins")
+            assert r.json() == {"local": f"http://localhost:{dash['port']}", "external": "https://web-abc.example.test:8443"}
+        finally:
+            WebTransportServer._tunnel_public = None
 
     async def test_serves_json(self, dash, http_client):
         with open(os.path.join(dash["web_dir"], "static_data.json"), "w", encoding="utf-8") as f:
