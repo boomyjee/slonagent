@@ -96,12 +96,12 @@ class FilesAPI:
             }
             if is_dir and os.path.isdir(os.path.join(full, ".git")):
                 entry["has_git"] = True
-            # Если файл доступен песочнице — даём URL вида /~<container_path>.
-            # Дашборд сам разрулит: статика → отдача, .py → CGI через worker.
+            # Если файл доступен песочнице — даём путь ~<container_path> относительно дашборда:
+            # он откроется на том адресе, где открыт сам дашборд. Статика → отдача, .py → CGI через worker.
             if sandbox:
                 cp = sandbox.resolve_host_path(full)
                 if cp:
-                    entry["url"] = await self.fork.get_url("/~" + cp)
+                    entry["url"] = "~" + cp
             entries.append(entry)
         return JSONResponse({"entries": entries})
 

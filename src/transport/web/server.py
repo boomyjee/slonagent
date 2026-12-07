@@ -9,7 +9,7 @@ WebTransport-инстансы регистрируют свои URL через `
 по url, чтоб одни и те же fork-уровневые роуты делил несколько инстансов
 одного форка)."""
 
-import asyncio, base64, contextlib, hashlib, hmac, inspect, logging, os, re, secrets, sys
+import asyncio, base64, contextlib, hashlib, hmac, inspect, logging, os, platform, re, secrets, sys
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
@@ -46,33 +46,15 @@ def _media_ranges(app):
     return media_ranges
 
 
-def tunnel_public_url(subdomain: str, sish_domain: str) -> str:
-    """Внешний адрес туннеля — однозначно из конфига (поддомен + домен sish), известен и пока туннель лежит."""
-    return f"https://{subdomain}.{sish_domain}:8443"
-
-
-async def start_tunnel(port: int, subdomain: str, sish_domain: str, sish_port: int, sish_key: str):
-    """Start SSH tunnel via sish using asyncssh. Returns (public_url, connection)."""
-    import asyncssh
-    key = asyncssh.import_private_key(sish_key)
-    conn = await asyncssh.connect(
-        sish_domain, sish_port, known_hosts=None, client_keys=[key], username="tunnel",
-        keepalive_interval=15, keepalive_count_max=4,
-    )
-    # Force IPv4 — the v6 connect hangs for ~2s before fail
-    await conn.forward_remote_port(subdomain, 80, "127.0.0.1", port)
-    url = tunnel_public_url(subdomain, sish_domain)
-    log.info("[tunnel] %s -> localhost:%d", url, port)
-    return url, conn
-
-
 class WebTransportServer:
     _app: FastAPI | None = None
     _port: int = 8765
     _password_hash: str = ""
-    _tunnel_url: str | None = None
-    _tunnel_public: str | None = None   # внешний адрес из конфига — есть, даже когда туннель лежит
-    _tunnel_ready: asyncio.Event | None = None
+    # Параметры туннеля — из конфига, пишутся в start(). Пустой домен — туннель не настроен.
+    _sish_domain: str = ""
+    _sish_port: int = 2222
+    _sish_key: str = ""
+    _sish_subdomain: str = ""
     _spawn_locks: dict[str, asyncio.Lock] = {}
     # agent-rpc токен: HMAC(_secret_seed, agent_id|password_hash). Минтится
     # при agent_token(), запоминается в _token_to_agent для O(1) резолва.
@@ -164,22 +146,38 @@ class WebTransportServer:
                cls._ct_eq(token, cls._make_auth_token(today - timedelta(days=1)))
 
     @classmethod
-    def public_origin(cls) -> str | None:
-        """Внешний адрес (origin) из конфига туннеля; None, если туннель не настроен. Не зависит от того, поднят ли туннель сейчас."""
-        return cls._tunnel_public
+    def local_url(cls, path: str = "") -> str:
+        return f"http://localhost:{cls._port}{path}"
 
     @classmethod
-    async def get_url(cls, path: str = "", force_localhost: bool = False,
-                      host: str | None = None, scheme: str = "http") -> str:
+    def tunnel_url(cls, path: str = "") -> str | None:
+        """Внешний адрес — из конфига туннеля (поддомен + домен sish), а не от живого подключения: он один и тот же,
+        пока туннель лежит и когда поднимется. None — туннель не настроен."""
+        if not cls._sish_domain:
+            return None
+        return f"https://{cls._sish_subdomain}.{cls._sish_domain}:8443{path}"
+
+    @classmethod
+    async def _start_tunnel(cls):
+        """Start SSH tunnel via sish using asyncssh. Returns the connection."""
+        import asyncssh
+        key = asyncssh.import_private_key(cls._sish_key)
+        conn = await asyncssh.connect(
+            cls._sish_domain, cls._sish_port, known_hosts=None, client_keys=[key], username="tunnel",
+            keepalive_interval=15, keepalive_count_max=4,
+        )
+        # Force IPv4 — the v6 connect hangs for ~2s before fail
+        await conn.forward_remote_port(cls._sish_subdomain, 80, "127.0.0.1", cls._port)
+        log.info("[tunnel] %s -> localhost:%d", cls.tunnel_url(), cls._port)
+        return conn
+
+    @classmethod
+    async def get_url(cls, path: str = "", host: str | None = None, scheme: str = "http") -> str:
+        """Адрес, по которому нас открывать: через туннель, если он настроен, иначе локальный.
+        host/scheme — для адреса хоста изнутри контейнера (ws к agent-rpc и sandbox-tunnel)."""
         if host is not None:
             return f"{scheme}://{host}:{cls._port}{path}"
-        if not force_localhost and cls._tunnel_ready is not None:
-            await cls._tunnel_ready.wait()
-        if not force_localhost and cls._tunnel_url:
-            secure = {"http": "https", "ws": "wss"}.get(scheme, scheme)
-            authority = cls._tunnel_url.split("://", 1)[1]
-            return f"{secure}://{authority}{path}"
-        return f"{scheme}://localhost:{cls._port}{path}"
+        return cls.tunnel_url(path) or cls.local_url(path)
 
     @classmethod
     async def get_auth_url(cls, path: str = "") -> str:
@@ -199,10 +197,13 @@ class WebTransportServer:
             return
         cls._port = config.get("port", 8765)
         cls._password_hash = config.get("password_hash", "")
-        sish_domain = config.get("sish_domain", "")
-        sish_port = config.get("sish_port", 2222)
-        sish_key = config.get("sish_key", "")
-        sish_subdomain = config.get("sish_subdomain", "")
+        cls._sish_domain = config.get("sish_domain", "")
+        cls._sish_port = config.get("sish_port", 2222)
+        cls._sish_key = config.get("sish_key", "")
+        # platform.node() (hostname), а не uuid.getnode() (MAC) — последний
+        # на машине с кучей виртуальных адаптеров меняется между ребутами.
+        machine = f"{platform.node()}:{os.path.abspath(sys.argv[0])}"
+        cls._sish_subdomain = config.get("sish_subdomain") or "web-" + hashlib.sha1(machine.encode()).hexdigest()[:6]
         loop = asyncio.get_running_loop()
         cls._app = FastAPI()
 
@@ -314,17 +315,7 @@ class WebTransportServer:
 
         loop.call_soon_threadsafe(lambda: asyncio.create_task(_run()))
 
-        if sish_domain:
-            if sish_subdomain:
-                subdomain = sish_subdomain
-            else:
-                # platform.node() (hostname), а не uuid.getnode() (MAC) — последний
-                # на машине с кучей виртуальных адаптеров меняется между ребутами.
-                import platform
-                key = f"{platform.node()}:{os.path.abspath(sys.argv[0])}"
-                subdomain = "web-" + hashlib.sha1(key.encode()).hexdigest()[:6]
-            cls._tunnel_ready = asyncio.Event()
-            cls._tunnel_public = tunnel_public_url(subdomain, sish_domain)
+        if cls.tunnel_url():
             async def _tunnel():
                 # Ретраи без конца: первые MAX_FAILS подряд — каждые 5 с (сетевые
                 # мерцания), дальше — раз в 5 минут. Успешный коннект сбрасывает
@@ -334,24 +325,18 @@ class WebTransportServer:
                 tunnel_conn = None
                 while True:
                     try:
-                        url, tunnel_conn = await start_tunnel(
-                            cls._port, subdomain, sish_domain, sish_port, sish_key,
-                        )
-                        cls._tunnel_url = url
+                        tunnel_conn = await cls._start_tunnel()
                         fails = 0
                     except Exception as e:
                         fails += 1
                         delay = 5 if fails < MAX_FAILS else 300
                         log.warning("Tunnel start failed (%d), retry in %ds: %s", fails, delay, e)
-                        cls._tunnel_ready.set()
                         await asyncio.sleep(delay)
                         continue
-                    cls._tunnel_ready.set()
                     try:
                         await tunnel_conn.wait_closed()
                     except Exception as e:
                         log.warning("Tunnel watcher error: %s", e)
-                    log.warning("Tunnel closed: was %s", cls._tunnel_url)
-                    cls._tunnel_url = None
+                    log.warning("Tunnel closed: %s", cls.tunnel_url())
                     await asyncio.sleep(5)
             loop.call_soon_threadsafe(asyncio.create_task, _tunnel())

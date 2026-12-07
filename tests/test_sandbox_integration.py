@@ -80,9 +80,6 @@ async def _bring_up_server_for(agent) -> None:
     локально пустой password_hash отдаёт 503), поэтому проба ходит с Basic-auth."""
     port = _free_port()
     WebTransportServer._app = None
-    WebTransportServer._tunnel_url = None
-    WebTransportServer._tunnel_public = None
-    WebTransportServer._tunnel_ready = None
     WebTransportServer._token_to_agent = {}
     WebTransportServer._secret_seed = None
     WebTransport._forks.clear()

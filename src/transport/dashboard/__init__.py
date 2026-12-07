@@ -1,7 +1,6 @@
 import asyncio, logging, mimetypes, os, re
 from contextvars import ContextVar
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
@@ -215,13 +214,9 @@ class DashboardFork(WebFork):
         return file_response(path, request, media_type=mime, headers=headers)
 
     async def _origins(self):
-        """Наши адреса: дома (local) и через туннель (external; None, если туннеля нет). Дашборд спрашивает один раз при загрузке:
-        ссылку на любой из них открывает через тот, на котором открыт сам, а «Copy URL» отдаёт внешний."""
-        origin = lambda url: "{0.scheme}://{0.netloc}".format(urlsplit(url))
-        # внешний — из конфига туннеля, а не от живого подключения: если дашборд загрузили, пока туннель лежал,
-        # он иначе запоминал «внешнего нет», а ссылки дерева файлов потом приходили с внешним адресом и не заменялись (07.12)
-        local, external = origin(await self.get_url(force_localhost=True)), WebTransportServer.public_origin()
-        return JSONResponse({"local": local, "external": external if external != local else None})
+        """Наши адреса: дома (local) и через туннель (external; None, если туннель не настроен). Дашборд спрашивает один раз
+        при загрузке: ссылку на любой из них открывает через тот, на котором открыт сам, а «Copy URL» отдаёт внешний."""
+        return JSONResponse({"local": WebTransportServer.local_url(), "external": WebTransportServer.tunnel_url()})
 
     async def _web_hook(self, request: Request):
         body = (await request.body()).decode()

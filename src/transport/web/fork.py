@@ -105,11 +105,8 @@ class WebFork:
 
     # ─── URL helpers ─────────────────────────────────────────────────────
 
-    async def get_url(self, sub_path: str = "", force_localhost: bool = False,
-                      host: str | None = None, scheme: str = "http") -> str:
-        return await WebTransportServer.get_url(
-            self._path(sub_path), force_localhost=force_localhost, host=host, scheme=scheme,
-        )
+    async def get_url(self, sub_path: str = "", host: str | None = None, scheme: str = "http") -> str:
+        return await WebTransportServer.get_url(self._path(sub_path), host=host, scheme=scheme)
 
     async def get_auth_url(self, sub_path: str = "") -> str:
         return await WebTransportServer.get_auth_url(self._path(sub_path))
