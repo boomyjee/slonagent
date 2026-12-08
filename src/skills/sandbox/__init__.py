@@ -1,6 +1,7 @@
 import asyncio, base64, hashlib, json, os, re, logging, shlex, subprocess, sys
 from contextlib import suppress
 from typing import Annotated
+from urllib.parse import quote
 from agent import Skill, tool
 
 from src.skills.sandbox import script_tools
@@ -39,6 +40,7 @@ class SandboxSkill(Skill):
         self._ensure_lock = asyncio.Lock()
         # shell_id → задача, ждущая завершения фоновой команды (см. _watch_shell).
         self._shell_watchers: dict[str, asyncio.Task] = {}
+        self._rpc_url_synced = False
 
     async def start(self):
         if self.agent.agent_dir is None:
@@ -494,16 +496,23 @@ class SandboxSkill(Skill):
             raise RuntimeError(f"unexpected `ip route show default` output: {result.stdout!r}")
         return parts[parts.index("via") + 1]
 
+    async def refresh_rpc_url(self):
+        """Из контейнера пришли с устаревшим токеном (хост перезапускался, а песочницу агент ещё не трогал).
+        Не чаще раза за жизнь процесса: токен за это время не меняется, а дёргать может кто угодно снаружи."""
+        if not self._rpc_url_synced:
+            await self._sync_rpc_url()
+
     async def _sync_rpc_url(self):
-        """Пишет URL host /agent-rpc/<token> в /run/slonagent.env внутри
+        """Пишет URL host /agent-rpc/<agent_id>/<token> в /run/slonagent.env внутри
         контейнера — источник истины для container_lib/agent.get_agent().
-        Зовётся один раз из _ensure_container на жизнь процесса."""
+        Зовётся из _ensure_container и, если туда ещё не дошло, из refresh_rpc_url."""
         from src.transport.web.server import WebTransportServer
         if WebTransportServer._app is None:
             return
+        self._rpc_url_synced = True
         token = WebTransportServer.agent_token(self.agent.id)
         url = await WebTransportServer.get_url(
-            f"/agent-rpc/{token}", host=await self.host_url(), scheme="ws",
+            f"/agent-rpc/{quote(self.agent.id)}/{token}", host=await self.host_url(), scheme="ws",
         )
         cmd = [self.runtime, "exec", "-e", f"URL={url}", self.container_name,
                "bash", "-c", 'printf "SLONAGENT_RPC_URL=%s\\n" "$URL" > /run/slonagent.env']

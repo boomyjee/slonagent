@@ -18,6 +18,7 @@ import sys
 
 import httpx
 import pytest
+import websockets
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -245,17 +246,16 @@ class TestAgentRpc:
 
         # Reset state и поднимаем заново — ровно как в fixture.
         WebTransportServer._app = None
-        WebTransportServer._token_to_agent = {}
         WebTransportServer._secret_seed = None
         WebTransportServer._server = None
         WebTransport._forks.clear()
         WebTransport.start({"port": port, "password_hash": "test"})
 
-        # Перерегистрируем агента (Agent._instances пережил рестарт сервера) +
-        # синхронизируем RPC URL в контейнере (новый токен → новый URL).
+        # Перерегистрируем агента (Agent._instances пережил рестарт сервера). Адрес в контейнере не трогаем:
+        # там остался токен прежнего процесса, и скрипт должен получить свежий сам — хост запишет его на отказ.
         agent = dash["agent"]
         Agent._instances[(agent.id, "")] = agent
-        await sb._sync_rpc_url()
+        sb._rpc_url_synced = False      # как в новом процессе
 
         async with httpx.AsyncClient(timeout=5.0, cookies={"auth": "test"}) as cl:
             base = f"http://127.0.0.1:{port}"
@@ -278,6 +278,25 @@ class TestAgentRpc:
         assert "OK" in r["stdout"], r
         assert "first" in transport.captured, transport.captured
         assert "second-after-reconnect" in transport.captured, transport.captured
+
+    async def test_wrong_token_is_rejected_and_refreshes_address_once(self, dash):
+        """Чужой с неверным токеном: соединение отвергнуто, адрес в контейнере переписан не больше одного раза."""
+        sb = dash["sandbox"]
+        await sb.exec(command="true")       # контейнер поднят, адрес записан
+        writes = []
+        real_sync = sb._sync_rpc_url
+        async def counting_sync():
+            writes.append(1)
+            await real_sync()
+        sb._sync_rpc_url = counting_sync
+        sb._rpc_url_synced = False          # как в новом процессе, где песочницу ещё не трогали
+
+        url = f"ws://127.0.0.1:{dash['port']}/agent-rpc/rpctest/{'0' * 32}"
+        for _ in range(3):
+            with pytest.raises(Exception):
+                async with websockets.connect(url):
+                    pass
+        assert writes == [1]
 
     async def test_no_rpc_url_when_no_fork(self, dash):
         """Sanity: если URL'а нет нигде (ни в файле, ни в env), get_agent()

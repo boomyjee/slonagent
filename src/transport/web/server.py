@@ -56,10 +56,9 @@ class WebTransportServer:
     _sish_key: str = ""
     _sish_subdomain: str = ""
     _spawn_locks: dict[str, asyncio.Lock] = {}
-    # agent-rpc токен: HMAC(_secret_seed, agent_id|password_hash). Минтится
-    # при agent_token(), запоминается в _token_to_agent для O(1) резолва.
+    # agent-rpc токен: HMAC(_secret_seed, agent_id|password_hash). Seed случайный на процесс — после рестарта
+    # токены прежнего процесса недействительны, чужой агент вычислить токен не может.
     _secret_seed: bytes | None = None
-    _token_to_agent: dict[str, str] = {}
     _server = None  # uvicorn.Server — для тестов которым нужно остановить процесс
 
     @classmethod
@@ -67,9 +66,7 @@ class WebTransportServer:
         if cls._secret_seed is None:
             cls._secret_seed = secrets.token_bytes(32)
         msg = f"{agent_id}|{cls._password_hash}".encode()
-        token = hmac.new(cls._secret_seed, msg, hashlib.sha256).hexdigest()[:32]
-        cls._token_to_agent[token] = agent_id
-        return token
+        return hmac.new(cls._secret_seed, msg, hashlib.sha256).hexdigest()[:32]
 
     @classmethod
     def register_route(cls, method: str, url: str, handler, auth: bool = True,
@@ -280,13 +277,13 @@ class WebTransportServer:
         async def root():
             return RedirectResponse("/main/dashboard/")
 
-        # /agent-rpc/{token} — единственный agent-rpc эндпоинт на процесс.
-        from src.transport.web.agent_rpc import handle_agent_rpc
+        # /agent-rpc/{agent_id}/{token} — единственный agent-rpc эндпоинт на процесс.
+        from src.transport.web.agent_rpc import handle_agent_rpc, refresh_rpc_url
 
-        @cls._app.websocket("/agent-rpc/{token}")
-        async def _agent_rpc(ws: WebSocket, token: str):
-            agent_id = cls._token_to_agent.get(token)
-            if agent_id is None:
+        @cls._app.websocket("/agent-rpc/{agent_id}/{token}")
+        async def _agent_rpc(ws: WebSocket, agent_id: str, token: str):
+            if not cls._ct_eq(token, cls.agent_token(agent_id)):
+                await refresh_rpc_url(agent_id)
                 await ws.close(code=4401)
                 return
             await handle_agent_rpc(agent_id, ws)

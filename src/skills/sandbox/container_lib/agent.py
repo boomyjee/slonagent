@@ -84,7 +84,15 @@ def _open_channel():
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "websockets"], check=True)
         from websockets.sync.client import connect
 
-    ws = connect(url)
+    try:
+        ws = connect(url)
+    except Exception:
+        # Хост перезапускался — токен в адресе устарел. На отказ хост сам записал нам свежий адрес; если его
+        # нет, причина другая.
+        fresh_url = _read_rpc_url()
+        if fresh_url == url:
+            raise
+        ws = connect(fresh_url)
 
     def readline():
         # Пустая recv (нормальное закрытие) → "" → reader-thread выходит из

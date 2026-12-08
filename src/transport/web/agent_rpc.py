@@ -1,4 +1,4 @@
-"""WebSocket /agent-rpc/{token}: in-container скрипт зовёт host-агента.
+"""WebSocket /agent-rpc/{agent_id}/{token}: in-container скрипт зовёт host-агента.
 
 `_Host` — единственная точка экспорта; всё остальное — обвязка WS↔Channel."""
 
@@ -35,6 +35,16 @@ _ALLOWED = {
     },
     Memory: {"clear", "add_turn"},
 }
+
+
+async def refresh_rpc_url(agent_id: str):
+    """Пришли с неверным токеном. Обычная причина — хост перезапускался, а в контейнере остался адрес с токеном
+    прежнего процесса. Записываем в контейнер этого агента актуальный адрес: клиент перечитает его и подключится
+    заново (см. container_lib/agent._open_channel). Прочитать запись можно только изнутри того же контейнера,
+    так что чужому она ничего не даёт; контейнер при этом не поднимаем, пишем только в уже работающий."""
+    agent = await Agent.get(agent_id, "")
+    if agent and agent.sandbox:
+        await agent.sandbox.refresh_rpc_url()
 
 
 async def handle_agent_rpc(agent_id: str, ws: WebSocket):
