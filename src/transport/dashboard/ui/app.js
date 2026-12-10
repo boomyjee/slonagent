@@ -411,8 +411,8 @@ class App extends Component {
                                         onOpenGitShow=${this._openGitShow} />
                             </div>`)}
                         ${tabs.filter(t => t.id.startsWith('url:')).map(t => html`
-                            <div key=${t.id} class=${cl.pane}
-                                 style=${{display: activeTab === t.id ? 'flex' : 'none'}}>
+                            <div key=${t.id}
+                                 class="${cl.pane} ${cl.urlPane}${activeTab === t.id ? '' : ' ' + cl.urlPaneHidden}">
                                 <${WebView} url=${t.id.slice(4)}
                                             ref=${c => { this._webViews[t.id] = c; }}
                                             onTitle=${title => this._onWebViewTitle(t.id, title)} />
@@ -481,6 +481,10 @@ cl.tree = css`flex: 1; overflow-y: auto; padding: 4px 0;`;
 cl.main = css`flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0;`;
 cl.content = css`flex: 1; display: flex; min-height: 0; position: relative;`;
 cl.pane = css`flex: 1; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;`;
+cl.urlPane = css`display: flex;`;
+// Неактивную страницу прячем, не отнимая у неё размер: с display: none iframe сжимается до нуля,
+// страница внутри пересчитывает раскладку и теряет скролл.
+cl.urlPaneHidden = css`position: absolute; inset: 0; visibility: hidden;`;
 
 cl.bottomNav = css`
   display: none;  /* hidden on desktop; the @media block below flips this */
