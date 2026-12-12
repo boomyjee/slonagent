@@ -40,7 +40,7 @@ export class Tabs extends Component {
     };
 
     _onMouseMove = (e) => {
-        if (!this._dragId || !this._barEl) return;
+        if (this._dragId == null || !this._barEl) return;   // id первого треда — пустая строка, она ложна
         const insertAt = this._computeInsertAt(e.clientX);
         if (insertAt !== this.state.dragInsertAt) this.setState({ dragInsertAt: insertAt });
     };
@@ -64,7 +64,7 @@ export class Tabs extends Component {
 
     _onMouseUp = () => {
         const at = this.state.dragInsertAt;
-        if (this._dragId && at != null) {
+        if (this._dragId != null && at != null) {
             this.props.onReorder?.(this._dragId, at);
         }
         this._stopDrag();
