@@ -96,6 +96,17 @@ class App extends Component {
             e.preventDefault();
             this._openUrl(href);
         });
+        // Наши страницы во вкладках (тот же origin) просят открыть вкладку:
+        //   parent.postMessage({ type: 'open_tab', uri: 'url:<адрес>' }, location.origin)
+        // uri — как у тула open_tab. Уже открытую вкладку только переключаем (страница игры
+        // не должна перезапускаться); reload: true — перезагрузить, как делает тул.
+        // Чужие сайты во вкладках — другой origin, их сообщения не слушаем.
+        window.addEventListener('message', e => {
+            if (e.origin !== location.origin) return;
+            const d = e.data;
+            if (!d || d.type !== 'open_tab' || typeof d.uri !== 'string') return;
+            this._openUri(d.uri, { reload: d.reload === true });
+        });
         // Наши адреса: дома (local) и через туннель (external) — см. _toOrigin
         this._origins = { local: location.origin, external: null };
         api('api/origins').then(d => { if (d?.local) this._origins = d; }).catch(() => {});
@@ -247,7 +258,7 @@ class App extends Component {
         this._setMobileView('editor');
     };
 
-    _openUrl = (url) => {
+    _openUrl = (url, { reload = true } = {}) => {
         url = this._toOrigin(url, location.origin);
         const id = `url:${url}`;
         let host;
@@ -259,8 +270,8 @@ class App extends Component {
             return { tabs: next, activeTab: id };
         });
         this._setMobileView('editor');
-        // Уже открытая вкладка — рефреш через ref WebView'а.
-        this._webViews?.[id]?.refresh();
+        // Уже открытая вкладка — рефреш через ref WebView'а (reload: false — только переключиться).
+        if (reload) this._webViews?.[id]?.refresh();
     };
 
     _onWebViewTitle = (id, title) => {
@@ -278,10 +289,11 @@ class App extends Component {
      *   git-blame:<path>              — blame
      *   url:<full url>                — iframe
      *   logs                          — лог-панель
+     * reload (для url:) — уже открытую вкладку перезагрузить (тул) или только переключиться.
      */
-    _openUri = (uri) => {
+    _openUri = (uri, { reload = true } = {}) => {
         if (uri === 'logs') return this.setState({ activeTab: 'logs' });
-        if (uri.startsWith('url:')) return this._openUrl(uri.slice(4));
+        if (uri.startsWith('url:')) return this._openUrl(uri.slice(4), { reload });
         if (uri.startsWith('git:')) return this._openGit(uri.slice(4), uri.slice(4).split(/[\/\\]/).pop());
         // git-show:/git-blame: и просто пути уходят в Editor — там уже есть
         // диспатч по префиксу. Открытие = добавить таб + revealLine не делаем.
