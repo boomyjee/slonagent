@@ -2,6 +2,9 @@ import { html, Component, css } from '../lib.js';
 
 const cl = {};
 
+// Ctrl+W (по физической клавише — в русской раскладке e.key = 'ц')
+export const isCloseKey = e => (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyW';
+
 export class WebView extends Component {
     refresh() {
         // Свои страницы — reload(). Чужим он запрещён: about:blank и обратно, адрес — только после load
@@ -31,6 +34,17 @@ export class WebView extends Component {
             const title = this._iframe.contentDocument?.title;
             if (title && this.props.onTitle) this.props.onTitle(title);
         } catch (_) {}
+        // Ctrl+W внутри нашей страницы приходит в её документ, не в дашборд: ловим его там
+        // (иначе Chrome закроет всё окно приложения). У чужой страницы окно недоступно — бросит.
+        try {
+            this._iframe.contentWindow.addEventListener('keydown', this._onFrameKeyDown, true);
+        } catch (_) {}
+    };
+
+    _onFrameKeyDown = e => {
+        if (!isCloseKey(e)) return;
+        e.preventDefault();
+        this.props.onCloseKey?.();
     };
 
     render({ url }) {

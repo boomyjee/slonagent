@@ -8,7 +8,7 @@ import { Editor } from './components/Editor.js';
 import { Tabs } from './components/common/Tabs.js';
 import { Logs } from './components/Logs.js';
 import { Git } from './components/Git.js';
-import { WebView } from './components/WebView.js';
+import { WebView, isCloseKey } from './components/WebView.js';
 import { api, currentRoot, setCurrentRoot } from './components/api.js';
 import { applyAll } from './theme.js';
 import { openSettingsDialog } from './components/SettingsDialog.js';
@@ -83,6 +83,18 @@ class App extends Component {
                 const id = this.state.activeTab;
                 if (id !== 'logs' && !id.startsWith('git:')) this._editor?.save(id);
             }
+            if (isCloseKey(e)) { e.preventDefault(); this._closeActiveTab(); }
+        });
+        // Ctrl+W — закрыть активную вкладку дашборда, а не окно. В окне установленного приложения
+        // Chrome не резервирует сочетания (IsReservedCommandOrKey: «In Apps mode, no keys are reserved»),
+        // так что preventDefault работает. Нажатие внутри нашей страницы во вкладке приходит
+        // в её документ — его ловит WebView (onCloseKey).
+        // Фокус в чужом сайте во вкладке: его нажатия нам не видны, Ctrl+W закрыл бы всё окно. Перехватить
+        // нельзя, поэтому на это время браузер переспрашивает об уходе — при любом закрытии окна, не только
+        // по Ctrl+W. У чужой страницы contentDocument недоступен (null).
+        window.addEventListener('beforeunload', e => {
+            const focused = document.activeElement;
+            if (focused?.tagName === 'IFRAME' && !focused.contentDocument) { e.preventDefault(); e.returnValue = ''; }
         });
         // Перехват кликов по http(s)-ссылкам по всему дашборду — открываем
         // во встроенной вкладке. Ctrl/Cmd/Shift/middle = дефолт браузера
@@ -319,6 +331,11 @@ class App extends Component {
         if (!id.startsWith('git:')) this._editor?.closeFile(id);
     };
 
+    _closeActiveTab = () => {
+        const t = this.state.tabs.find(x => x.id === this.state.activeTab);
+        if (t && t.closable !== false) this._closeTab(t.id);
+    };
+
     _closeOthers = (keepId) => {
         const closing = this.state.tabs.filter(t => t.closable !== false && t.id !== keepId);
         for (const t of closing) {
@@ -427,6 +444,7 @@ class App extends Component {
                                  class="${cl.pane} ${cl.urlPane}${activeTab === t.id ? '' : ' ' + cl.urlPaneHidden}">
                                 <${WebView} url=${t.id.slice(4)}
                                             ref=${c => { this._webViews[t.id] = c; }}
+                                            onCloseKey=${this._closeActiveTab}
                                             onTitle=${title => this._onWebViewTitle(t.id, title)} />
                             </div>`)}
                         <div class=${cl.pane} style=${{display: activeFile ? 'flex' : 'none'}}>
