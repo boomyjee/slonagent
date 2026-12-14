@@ -17,7 +17,9 @@ _RPC_ENV_FILE = "/run/slonagent.env"
 
 
 def get_agent(thread_id: str | None = None):
-    """Прокси на host-агента. По умолчанию — текущий (thread_id="").
+    """Прокси на host-агента. Без thread_id — агент того треда, который запустил этот процесс
+    (хост кладёт его в SLON_THREAD_ID при каждом запуске команды или тула); у процесса, запущенного
+    не из треда (CGI-скрипт), — агент основного.
 
     Открывает один WebSocket к host'у на первый вызов в процессе, потом
     переиспользует. URL читается из /run/slonagent.env — host пишет туда
@@ -25,6 +27,8 @@ def get_agent(thread_id: str | None = None):
     остаётся как fallback (тесты, ручной запуск вне песочницы).
     """
     from rpc import Proxy, _ProxyCall
+    if thread_id is None:
+        thread_id = os.environ.get("SLON_THREAD_ID", "")
     result = Proxy(_ensure_channel(), "host").get_agent(thread_id)
     # Host-side make_agent async → Proxy.__call__ возвращает _ProxyCall
     # (обёртка над in-flight future). Разворачиваем синхронно — sandbox-
@@ -130,15 +134,13 @@ def tool(description: str):
 
 
 class Skill:
-    _thread_id: str = ""  # выставляется runner'ом перед вызовом тула
-
     @property
     def agent(self):
-        """Прокси на host-агента для текущего thread_id. Лениво открывает
+        """Прокси на host-агента запустившего треда. Лениво открывает
         WS на /agent-rpc при первом обращении, кеширует на инстансе —
         тулы не трогающие агента не платят за RPC-канал."""
         if not hasattr(self, "_agent_cache"):
-            self._agent_cache = get_agent(self._thread_id)
+            self._agent_cache = get_agent()
         return self._agent_cache
 
     async def start(self):

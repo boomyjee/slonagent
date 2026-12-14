@@ -20,6 +20,7 @@ class FakeAgent:
     def __init__(self):
         self.injected: list[str] = []
         self.processed: list[list] = []
+        self.thread_id = ""
         self.transport = SimpleNamespace(inject_message=self._inject)
 
     async def _inject(self, text):
@@ -159,6 +160,19 @@ async def test_invalid_shell_id_rejected_before_any_command():
         assert "error" in await sb.read_shell(shell_id=bad)
         assert "error" in await sb.kill_shell(shell_id=bad)
     assert run.calls == []
+
+
+async def test_command_is_told_which_thread_started_it():
+    # По SLON_THREAD_ID скрипт в контейнере получает через get_agent() агента своего треда, а не основного.
+    run = FakeRun()
+    sb = _skill(run)
+    sb.agent.thread_id = "a1b2c3d4"
+    await sb.exec(command="python job.py")
+    r = await sb.exec(command="python server.py", background=True)
+    await asyncio.sleep(0)
+    for cmd in run.calls[:2]:
+        assert cmd[cmd.index("SLON_THREAD_ID=a1b2c3d4") - 1] == "-e"
+    await sb.kill_shell(shell_id=r["shell_id"])
 
 
 async def test_foreground_command_runs_unwrapped():

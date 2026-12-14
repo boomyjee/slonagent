@@ -114,6 +114,24 @@ def fake_ws_factory(monkeypatch):
 
 # ── _ensure_channel: первое открытие + кеширование ───────────────────────────
 
+def test_get_agent_defaults_to_the_thread_that_started_the_process(fake_ws_factory, monkeypatch):
+    asked = []
+
+    class FakeProxy:
+        def __init__(self, channel, name): pass
+        def get_agent(self, thread_id):
+            asked.append(thread_id)
+
+    monkeypatch.setattr(sys.modules["rpc"], "Proxy", FakeProxy)
+    monkeypatch.setenv("SLON_THREAD_ID", "a1b2c3d4")
+    agent_mod.get_agent()
+    agent_mod.Skill().agent                  # тул-скрипт: тот же тред
+    agent_mod.get_agent("other")             # явно названный тред важнее
+    monkeypatch.delenv("SLON_THREAD_ID")     # запущен не из треда (CGI) — основной
+    agent_mod.get_agent()
+    assert asked == ["a1b2c3d4", "a1b2c3d4", "other", ""]
+
+
 def test_first_call_opens_channel(fake_ws_factory):
     ch = agent_mod._ensure_channel()
     assert ch is not None

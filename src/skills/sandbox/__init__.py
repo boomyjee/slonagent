@@ -73,6 +73,11 @@ class SandboxSkill(Skill):
                 result.append(t)
         return result
 
+    def _exec_env(self) -> list[str]:
+        """Окружение каждого процесса, который мы запускаем в контейнере. SLON_THREAD_ID — чтобы
+        get_agent() в скрипте вернул агента треда, который его запустил, а не основного."""
+        return ["-e", "PYTHONPATH=/slonagent", "-e", f"SLON_THREAD_ID={self.agent.thread_id or ''}"]
+
     def _lib_dir(self):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "container_lib")
 
@@ -93,11 +98,10 @@ class SandboxSkill(Skill):
             return {"error": f"Не удалось запустить контейнер: {e}"}
 
         rel = os.path.relpath(script_path, self.workspace_dir).replace("\\", "/")
-        thread_id = self.agent.thread_id or ""
-        cmd = [self.runtime, "exec", "-e", "PYTHONPATH=/slonagent", "-w", "/workspace",
+        cmd = [self.runtime, "exec", *self._exec_env(), "-w", "/workspace",
                self.container_name, "python", "/slonagent/runner.py",
                f"/workspace/{rel}", tool_name,
-               json.dumps(args, ensure_ascii=False), thread_id]
+               json.dumps(args, ensure_ascii=False)]
 
         proc = await self._run(cmd, capture_output=True, text=True,
                                encoding="utf-8", errors="replace")
@@ -563,7 +567,7 @@ class SandboxSkill(Skill):
                 f"code=$?; echo $code > {_SHELL_LOG_DIR}/{marker}.exit; exit $code"
             )
         docker_cmd = [
-            self.runtime, "exec", "-e", "PYTHONPATH=/slonagent",
+            self.runtime, "exec", *self._exec_env(),
             "-e", f"_SLON_MARKER={marker}", "-w", workdir, self.container_name,
             "bash", "-lc", script,
         ]

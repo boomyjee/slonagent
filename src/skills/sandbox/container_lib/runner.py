@@ -1,10 +1,9 @@
 """Tool entry-point для скриптов в песочнице.
 
-Usage: python runner.py <script_path> <tool_name> <args_json> <thread_id>
+Usage: python runner.py <script_path> <tool_name> <args_json>
 
 Импортит скрипт, находит @tool-метод на Skill-классе по имени, создаёт
-скилл (с _thread_id для лениво-резолвящегося self.agent), вызывает,
-печатает результат в stdout с маркером.
+скилл, вызывает, печатает результат в stdout с маркером.
 
 Запускается host'ом через `podman exec`. Один tool-call = один процесс."""
 
@@ -36,11 +35,10 @@ def _find_tool(mod, tool_name):
 
 
 async def main():
-    script, tool_name, args_json, thread_id = sys.argv[1:5]
+    script, tool_name, args_json = sys.argv[1:4]
     mod = _load(script)
     cls, fn = _find_tool(mod, tool_name)
     skill = cls()
-    skill._thread_id = thread_id
     result = fn(skill, **json.loads(args_json))
     if asyncio.iscoroutine(result):
         result = await result
