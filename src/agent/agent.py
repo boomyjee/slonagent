@@ -382,9 +382,9 @@ class Agent:
     def call_before_next_message(self, coro):
         self._message_queue.put_nowait(coro)
 
-    async def next_message(self) -> tuple[list, any, bool]:
+    async def next_message(self,wait_for_message=True) -> tuple[list, any, bool]:
         batch = []
-        while not batch or not self._message_queue.empty():
+        while (wait_for_message and not batch) or not self._message_queue.empty():
             item = await self._message_queue.get()
             if asyncio.iscoroutine(item):
                 try:
@@ -399,7 +399,8 @@ class Agent:
         user_message_id = next((mid for _, mid, _ in batch if mid is not None), None)
         trigger_answer = any(t for _, _, t in batch)
         user_query = " ".join(p.get("text", "") for p in content_parts if isinstance(p, dict) and "text" in p).strip()
-        logging.info("[agent] incoming: %r", user_query)
+        if batch:
+            logging.info("[agent] incoming: %r", user_query)
         return content_parts, user_message_id, trigger_answer
 
     async def start(self, run_loop=True):
@@ -577,6 +578,11 @@ class Agent:
                                     break
                                 result_turns = await self.dispatch_tool_calls(turn)
                                 await self.memory.add_turn(turn, *result_turns)
+
+                                content_parts, user_message_id, trigger_answer = await self.next_message(wait_for_message=False)
+                                if content_parts:
+                                    await self.memory.add_turn({"role": "user", "content": content_parts, "_user_message_id": user_message_id})
+
                                 iteration += 1
                                 turn = await self.llm()
                             else:

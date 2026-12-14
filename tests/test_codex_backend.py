@@ -1,6 +1,7 @@
 """Юнит-тесты CodexBackend: модели OpenAI по подписке ChatGPT напрямую через Responses API.
 Без сети — ответ сервера подменён (httpx.MockTransport), токен тоже.
 """
+import asyncio
 import json
 import os
 import sys
@@ -19,11 +20,15 @@ from agent import Skill, tool
 from src.agent.agent import Agent, BadFinishReason
 from src.agent.backends import codex
 from src.agent.backends.codex import CodexBackend
+from src.transport.base import BaseTransport
 
 
 class PassthroughCompressor(Skill):
     async def compress(self, turns):
         return turns
+
+    async def add_turn(self, turn):
+        pass
 
 
 class TableSkill(Skill):
@@ -190,6 +195,54 @@ async def test_next_request_replays_the_stored_answer(monkeypatch):
 
     replayed = json.loads(requests[1].content)["input"]
     assert replayed[-2:] == [call, {"type": "function_call_output", "call_id": "call_9", "output": '{"rows": []}'}]
+
+
+class InterruptedSkill(Skill):
+    """Пока тул работает, пользователь дописывает сообщение, а в очередь встаёт отложенное действие."""
+    def __init__(self):
+        super().__init__()
+        self.deferred_ran = False
+
+    @tool("Долгая работа.")
+    async def work(self) -> dict:
+        async def deferred():
+            self.deferred_ran = True
+        self.agent.call_before_next_message(deferred())
+        await self.agent.process_message([{"type": "text", "text": "и ещё учти вот это"}])
+        return {"done": True}
+
+
+class AnswerTransport(BaseTransport):
+    def __init__(self):
+        super().__init__()
+        self.answered = asyncio.Event()
+
+    async def send_processing(self, active: bool):
+        if not active:
+            self.answered.set()
+
+
+async def test_message_sent_during_tools_reaches_the_next_request_of_the_same_answer(monkeypatch):
+    call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "interrupted_work", "arguments": "{}"}
+    skill = InterruptedSkill()
+    agent, backend, requests = make_backend(monkeypatch, [
+        sse({"type": "response.output_item.done", "item": call}, completed()),
+        sse({"type": "response.output_text.delta", "delta": "учёл"}, completed()),
+    ], skills=[skill])
+    agent.transport = AnswerTransport()
+    agent.transport.set_agent(agent)
+    loop = asyncio.create_task(agent.loop())
+    try:
+        await agent.process_message([{"type": "text", "text": "поработай"}])
+        await asyncio.wait_for(agent.transport.answered.wait(), timeout=5)
+    finally:
+        loop.cancel()
+
+    # Ответ не повис на отложенном действии и не начал второй ход ради дописанного сообщения.
+    assert len(requests) == 2 and skill.deferred_ran
+    tail = json.loads(requests[1].content)["input"][-2:]
+    assert tail[0] == {"type": "function_call_output", "call_id": "call_1", "output": '{"done": true}'}
+    assert tail[1]["role"] == "user" and "и ещё учти вот это" in json.dumps(tail[1], ensure_ascii=False)
 
 
 # ─── кэш ─────────────────────────────────────────────────────────────────────
