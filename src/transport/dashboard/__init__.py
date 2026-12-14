@@ -1,4 +1,4 @@
-import asyncio, logging, mimetypes, os, re
+import asyncio, json, logging, mimetypes, os, re
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -7,10 +7,11 @@ from fastapi.responses import JSONResponse, Response
 
 from typing import Annotated
 
-from agent import Skill, tool
+from agent import Agent, Skill, tool
 from src.transport.web import WebTransport, WebFork
 from src.transport.web.fork import file_response
 from src.transport.web.server import WebTransportServer
+from src.memory.memory import Memory
 from src.transport.dashboard.files import FilesAPI
 from src.transport.dashboard.git import GitAPI
 from src.transport.dashboard.sandbox_proxy import SandboxProxy
@@ -157,6 +158,7 @@ class DashboardFork(WebFork):
             self.register_route(m, "/~/{filepath:path}", self._serve_sandbox_fs)
         self.register_route("post", "/web-hook", self._web_hook)
         self.register_route("get", "/api/origins", self._origins)
+        self.register_route("get", "/api/context", self._context)
         # Reverse-tunnel proxy for ports bound inside the sandbox container.
         # Tunnel endpoint must be registered before the generic /sandbox/{port}
         # proxy so its static path wins over path-capture routing.
@@ -218,6 +220,40 @@ class DashboardFork(WebFork):
         при загрузке: ссылку на любой из них открывает через тот, на котором открыт сам, а «Copy URL» отдаёт внешний."""
         return JSONResponse({"local": WebTransportServer.local_url(), "external": WebTransportServer.tunnel_url()})
 
+    async def _context(self, thread_id: str = ""):
+        """Из чего состоит контекст модели в треде — для панели «Контекст»: тулы и системный промпт по скиллам,
+        история по типам записей. Токены — оценка по длине текста, как Memory считает память."""
+        agent = await Agent.get(self.ref_agent.id, thread_id)
+        user_text = agent.memory.last_user_query()
+        tools, prompts, history = [], [], {}
+        for skill in agent.skills:
+            name = type(skill).__name__
+            tools_text = ""
+            for decl in skill.get_tools():
+                fn = decl["function"]
+                extra = await skill.get_tool_prompt(fn["name"])
+                parameters = json.dumps(fn.get("parameters") or {}, ensure_ascii=False, indent=2)
+                tools_text += f"## {fn['name']}\n{fn['description']}\n{extra}\n{parameters}\n\n"
+            prompt = await skill.get_context_prompt(user_text)
+            tools.append({"title": name, "text": tools_text, "tokens": Memory.count_text_tokens(tools_text)})
+            prompts.append({"title": name, "text": prompt, "tokens": Memory.count_text_tokens(prompt)})
+        for turn in agent.memory._turns:
+            content = turn.get("content") or ""
+            if isinstance(content, list):
+                content = "\n".join(block.get("text", "") if block.get("type") == "text" else "[картинка]"
+                                    for block in content if isinstance(block, dict))
+            calls = [f'{call["function"]["name"]}({call["function"].get("arguments") or ""})'
+                     for call in turn.get("tool_calls") or ()]
+            kind = {"user": "Пользователь", "assistant": "Модель"}.get(turn.get("role")) or f"Результаты {turn.get('name')}"
+            group = history.setdefault(kind, {"title": kind, "text": "", "tokens": 0})
+            group["text"] += "\n".join(filter(None, [content, *calls])) + "\n\n"
+            group["tokens"] += Memory.count_tokens([turn])  # картинки — как в памяти
+        sections = {"Тулы": tools, "Системный промпт": prompts, "История": list(history.values())}
+        return JSONResponse([
+            {"title": title, "items": sorted((item for item in items if item["text"]), key=lambda item: -item["tokens"])}
+            for title, items in sections.items()
+        ])
+
     async def _web_hook(self, request: Request):
         body = (await request.body()).decode()
         text = f"[web-hook] {body}"
@@ -226,7 +262,6 @@ class DashboardFork(WebFork):
             "thread_id": "", "text": text,
         }, replay=True)
         if "" not in self.transports:
-            from agent import Agent
             await Agent.get(self.ref_agent.id, "")
         await self.transports[""].process_message(
             content_parts=[{"type": "text", "text": text}],

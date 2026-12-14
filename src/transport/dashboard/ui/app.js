@@ -7,6 +7,7 @@ import { openChangeRootDialog } from './components/ChangeRootDialog.js';
 import { Editor } from './components/Editor.js';
 import { Tabs } from './components/common/Tabs.js';
 import { Logs } from './components/Logs.js';
+import { Context } from './components/Context.js';
 import { Git } from './components/Git.js';
 import { WebView, isCloseKey } from './components/WebView.js';
 import { api, currentRoot, setCurrentRoot } from './components/api.js';
@@ -270,6 +271,18 @@ class App extends Component {
         this._setMobileView('editor');
     };
 
+    // Из меню таба треда в чате: из чего состоит контекст модели в этом треде.
+    openContext = (threadId, name) => {
+        const id = `context:${threadId}`;
+        this.setState(({ tabs }) => {
+            const next = tabs.some(t => t.id === id)
+                ? tabs
+                : [...tabs, { id, label: `◔ ${name || 'Untitled'}`, closable: true }];
+            return { tabs: next, activeTab: id };
+        });
+        this._setMobileView('editor');
+    };
+
     _openUrl = (url, { reload = true } = {}) => {
         url = this._toOrigin(url, location.origin);
         const id = `url:${url}`;
@@ -301,11 +314,13 @@ class App extends Component {
      *   git-blame:<path>              — blame
      *   url:<full url>                — iframe
      *   logs                          — лог-панель
+     *   context:<thread id>           — контекст модели в треде
      * reload (для url:) — уже открытую вкладку перезагрузить (тул) или только переключиться.
      */
     _openUri = (uri, { reload = true } = {}) => {
         if (uri === 'logs') return this.setState({ activeTab: 'logs' });
         if (uri.startsWith('url:')) return this._openUrl(uri.slice(4), { reload });
+        if (uri.startsWith('context:')) return this.openContext(uri.slice(8));
         if (uri.startsWith('git:')) return this._openGit(uri.slice(4), uri.slice(4).split(/[\/\\]/).pop());
         // git-show:/git-blame: и просто пути уходят в Editor — там уже есть
         // диспатч по префиксу. Открытие = добавить таб + revealLine не делаем.
@@ -398,7 +413,8 @@ class App extends Component {
         const isLogs = activeTab === 'logs';
         const isGit = activeTab.startsWith('git:');
         const isUrl = activeTab.startsWith('url:');
-        const activeFile = !isLogs && !isGit && !isUrl ? activeTab : null;
+        const isContext = activeTab.startsWith('context:');
+        const activeFile = !isLogs && !isGit && !isUrl && !isContext ? activeTab : null;
         this._webViews = this._webViews || {};
         return html`
             <${IdeContext.Provider} value=${ideContext}>
@@ -438,6 +454,11 @@ class App extends Component {
                                         refreshKey=${gitRefreshKey}
                                         onOpenFile=${this._openFile}
                                         onOpenGitShow=${this._openGitShow} />
+                            </div>`)}
+                        ${tabs.filter(t => t.id.startsWith('context:')).map(t => html`
+                            <div key=${t.id} class=${cl.pane}
+                                 style=${{display: activeTab === t.id ? 'flex' : 'none'}}>
+                                <${Context} threadId=${t.id.slice(8)} active=${activeTab === t.id} />
                             </div>`)}
                         ${tabs.filter(t => t.id.startsWith('url:')).map(t => html`
                             <div key=${t.id}

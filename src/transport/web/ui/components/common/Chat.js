@@ -127,6 +127,11 @@ export class Chat extends Component {
         this._dialogs[tid]?.handleEvent(ev);
     }    
 
+    _tabMenu = (tab) => [
+        { label: 'Переименовать', action: () => this._onRenameTab(tab.id) },
+        ...(this.props.app.openContext ? [{ label: 'Контекст', action: () => this.props.app.openContext(tab.id, this.state.threads[tab.id]) }] : []),
+    ];
+
     _onUnreadClick = (id) => (e) => {
         e.stopPropagation();
         this._dialogs[id]?.jumpToUnread();
@@ -247,7 +252,7 @@ export class Chat extends Component {
                              onSelect=${this._onSelectTab}
                              onClose=${this._onCloseTab}
                              onReorder=${this._onReorderTab}
-                             contextItems=${threadsEnabled ? (t => [{ label: 'Переименовать', action: () => this._onRenameTab(t.id) }]) : null} />
+                             contextItems=${threadsEnabled ? this._tabMenu : null} />
                     ${threadsEnabled && html`
                         <button class=${cl.headerBtn} title="История тредов" onClick=${this._onShowHistory}>${ICON_CLOCK}</button>
                         <button class=${cl.headerBtn} title="Новый тред" onClick=${this._onAddTab}>${ICON_PLUS}</button>`}

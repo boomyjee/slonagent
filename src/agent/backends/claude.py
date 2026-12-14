@@ -34,7 +34,6 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
 )
 
-from src.agent.skill import Skill, bypass
 from src.agent.backends.base import BaseBackend
 
 log = logging.getLogger(__name__)
@@ -73,16 +72,6 @@ def _next_stream_id() -> int:
     return _STREAM_ID_BASE + _stream_id_counter
 
 
-class ClaudeAgentSkill(Skill):
-    @bypass("context", "Заполнение контекста claude'а", standalone=True)
-    async def context_command(self, args: str) -> str:
-        client = self.agent._client
-        if client is None:
-            return "Клод ещё не запускался в этой сессии."
-        u = await client.get_context_usage()
-        return f"📊 Контекст: {u['totalTokens']:,} / {u['maxTokens']:,} ({u['percentage']:.1f}%)"
-
-
 class ClaudeBackend(BaseBackend):
     def __init__(self, agent, sdk_options: dict | None = None):
         """sdk_options — словарь, который переопределяет/добавляет ключи
@@ -97,9 +86,6 @@ class ClaudeBackend(BaseBackend):
         """
         super().__init__(agent)
         self._sdk_options = sdk_options or {}
-        skill = ClaudeAgentSkill()
-        skill.register(self)
-        agent.skills.insert(0, skill)
         # cwd живёт под memory_dir (там же claude-сессии и LOG.md). Для
         # эфемерного агента (memory_dir пустой) явно берём process cwd —
         # это то же что claude CLI использовал бы по умолчанию, но раз
