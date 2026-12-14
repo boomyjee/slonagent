@@ -533,7 +533,10 @@ class SandboxSkill(Skill):
         "(сервер, watcher — им timeout=0) — "
         "вернёт shell_id сразу. Когда команда завершится, придёт сообщение с кодом возврата и "
         "хвостом вывода — опрашивать не нужно. Вывод по ходу — sandbox_read_shell, "
-        "убить — sandbox_kill_shell."
+        "убить — sandbox_kill_shell. "
+        "Из python-скрипта доступны твои тулы: `from agent import tools; r = tools.web_search(query='...')` "
+        "вернёт dict с ответом тула — так можно за одну команду вызвать несколько тулов, обработать "
+        "ответы и напечатать только нужное."
     )
     async def exec(
         self,

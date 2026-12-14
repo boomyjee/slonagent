@@ -11,6 +11,7 @@ host-агента, проверяем побочный эффект на хос�
     .venv\\Scripts\\python -m pytest tests/test_sandbox_agent_rpc.py -v -m integration
 """
 import asyncio
+import base64
 import os
 import socket
 import subprocess
@@ -154,6 +155,32 @@ class TestAgentRpc:
         r = await sb.exec("python /workspace/rpc_send.py", timeout=180)
         assert r["exit_code"] == 0, r
         assert "hello-from-container" in transport.captured, transport.captured
+
+    async def test_script_calls_agent_tools(self, dash):
+        """Скрипт в контейнере зовёт тул агента как функцию и получает его ответ."""
+        sb = dash["sandbox"]
+        with open(os.path.join(sb.workspace_dir, "data.txt"), "w", encoding="utf-8") as f:
+            f.write("alpha\nbeta\ngamma\n")
+        script_path = os.path.join(sb.workspace_dir, "rpc_tools.py")
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(
+                "from agent import tools\n"
+                "listing = tools.sandbox_exec(command='cat /workspace/data.txt')\n"
+                "rows = listing['stdout'].split()\n"
+                "print('rows:', len(rows), 'last:', rows[-1])\n"
+                "shot = tools.sandbox_read(path='/workspace/dot.png')\n"
+                "url = shot['_parts'][0]['image_url']['url']\n"
+                "print('image:', type(shot['_parts']).__name__, url[:22], len(url) > 60)\n"
+                "print('unknown:', tools.no_such_tool())\n"
+            )
+        with open(os.path.join(sb.workspace_dir, "dot.png"), "wb") as f:
+            f.write(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+        r = await sb.exec("python /workspace/rpc_tools.py", timeout=180)
+        assert r["exit_code"] == 0, r
+        assert "rows: 3 last: gamma" in r["stdout"], r
+        assert "image: list data:image/png;base64, True" in r["stdout"], r
+        assert "unknown: {'error': 'Tool no_such_tool not found'}" in r["stdout"], r
 
     async def test_memory_add_turn_persists_on_host(self, dash):
         """Скрипт зовёт agent.memory.add_turn — host-side memory._turns содержит запись."""

@@ -11,6 +11,7 @@ WS-канал к хосту глобально кэшируется (один н
 5. Полный цикл: канал умер, .wait() на pending бросает (не висит вечно)
 """
 import importlib.util
+import json
 import os
 import queue
 import sys
@@ -130,6 +131,35 @@ def test_get_agent_defaults_to_the_thread_that_started_the_process(fake_ws_facto
     monkeypatch.delenv("SLON_THREAD_ID")     # запущен не из треда (CGI) — основной
     agent_mod.get_agent()
     assert asked == ["a1b2c3d4", "a1b2c3d4", "other", ""]
+
+
+def test_tools_call_a_host_tool_by_name_and_return_its_answer(fake_ws_factory, monkeypatch):
+    asked = []
+
+    class FakeAgent:
+        def dispatch_tool_calls(self, turn):
+            asked.append(turn)
+            return [{"role": "tool", "tool_call_id": "web_search", "name": "web_search",
+                     "content": '{"results": ["раз", "два"]}'}]
+
+    monkeypatch.setattr(agent_mod, "get_agent", lambda: FakeAgent())
+    assert agent_mod.tools.web_search(query="погода", count=2) == {"results": ["раз", "два"]}
+    [call] = asked[0]["tool_calls"]
+    assert call["function"]["name"] == "web_search"
+    assert json.loads(call["function"]["arguments"]) == {"query": "погода", "count": 2}
+
+
+def test_tools_return_attachments_the_tool_sent_alongside_its_answer(monkeypatch):
+    # Тул с картинкой: хост отдаёт два хода — ответ тула и ход с вложениями.
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+
+    class FakeAgent:
+        def dispatch_tool_calls(self, turn):
+            return [{"role": "tool", "tool_call_id": "sandbox_read", "name": "sandbox_read", "content": "{}"},
+                    {"role": "user", "content": [image]}]
+
+    monkeypatch.setattr(agent_mod, "get_agent", lambda: FakeAgent())
+    assert agent_mod.tools.sandbox_read(path="/workspace/a.png") == {"_parts": [image]}
 
 
 def test_first_call_opens_channel(fake_ws_factory):

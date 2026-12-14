@@ -1,7 +1,7 @@
 """Stub library for slonagent sandbox scripts.
 
 Usage:
-    from agent import Skill, tool, get_agent
+    from agent import Skill, tool, get_agent, tools
 """
 
 import json
@@ -123,6 +123,37 @@ def _open_channel():
     ch._ws = ws  # для _ensure_channel: проверять живой ли ws
     ch.start()
     return ch
+
+
+class _Tools:
+    """Тулы агента как функции: `tools.web_search(query="...")` → dict с ответом тула.
+
+    Имя — то же, под которым тул видит модель. Скрипт может вызвать несколько тулов, обработать
+    ответы и напечатать только нужное: модель увидит вывод скрипта, а не каждый ответ целиком.
+
+    Картинки и прочие вложения, которые тул отдаёт модели отдельным сообщением, лежат в ответе
+    под ключом "_parts" — там же, где их вернул сам тул.
+    """
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):    # служебные атрибуты питона (copy, inspect) — не тулы
+            raise AttributeError(name)
+
+        def call(**arguments):
+            turns = get_agent().dispatch_tool_calls({"tool_calls": [{"id": name, "function": {
+                "name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]})
+            # Хостовый метод асинхронный — из обычного скрипта дожидаемся ответа здесь.
+            turns = turns.wait() if hasattr(turns, "wait") else turns
+            # Хост отдаёт ответ тула и, если тул приложил вложения, следом ход с ними.
+            answer, *attachments = turns
+            result = json.loads(answer["content"])
+            if attachments:
+                result["_parts"] = attachments[0]["content"]
+            return result
+        return call
+
+
+tools = _Tools()
 
 
 def tool(description: str):
