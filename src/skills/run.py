@@ -17,13 +17,11 @@
 аргументы), запуск без shell — инъекции через аргументы невозможны.
 """
 
-import asyncio
 import logging
 from typing import Annotated
 
 from agent import Skill, tool
-
-_OUTPUT_LIMIT = 100_000  # символов stdout/stderr в ответе тула
+from src.skills.host import run_process
 
 
 class RunSkill(Skill):
@@ -41,16 +39,4 @@ class RunSkill(Skill):
     async def run(self, args: Annotated[list[str], "Аргументы командной строки"] = []):
         argv = [self.path, *[str(a) for a in args]]
         logging.info("RunSkill %s: %s", self.name, argv)
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=self.cwd,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            return {"error": f"timeout {self.timeout}s"}
-        return {
-            "exit_code": proc.returncode,
-            "stdout": stdout.decode("utf-8", "replace")[-_OUTPUT_LIMIT:],
-            "stderr": stderr.decode("utf-8", "replace")[-_OUTPUT_LIMIT:],
-        }
+        return await run_process(argv, self.cwd, self.timeout)
