@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, Optional
 
+from src.memory.memory import Memory
+
 log = logging.getLogger(__name__)
 
 TOP_K = 10
@@ -180,13 +182,13 @@ def _is_real_document_where(is_real_document: Optional[bool]) -> tuple[str, list
 
 
 def _count_tokens(text: str) -> int:
-    """Оценка числа токенов (tiktoken cl100k_base если доступен, иначе len//4)."""
+    """Оценка числа токенов (tiktoken cl100k_base если доступен, иначе оценка Memory)."""
     try:
         import tiktoken
         enc = tiktoken.get_encoding("cl100k_base")
         return len(enc.encode(text))
     except Exception:
-        return max(1, len(text) // 4)
+        return max(1, Memory.count_text_tokens(text))
 
 
 def _apply_token_budget(results: list, max_tokens: int) -> list:

@@ -225,6 +225,12 @@ class TestCountTokens:
     def test_empty(self):
         assert Memory.count_tokens([]) == 0
 
+    def test_cyrillic_costs_more_than_latin(self):
+        # Русский текст той же длины — примерно в 1,6 раза больше токенов, чем английский.
+        assert Memory.count_text_tokens("a" * 1000) == 250
+        assert Memory.count_text_tokens("я" * 1000) == 400
+        assert Memory.count_text_tokens("привет, world!") == int(6 / 2.5 + 8 / 4)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 3. Agent loop — с mock-клиентом

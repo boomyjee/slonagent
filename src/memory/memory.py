@@ -162,6 +162,11 @@ class Memory:
             provider.copy_from(src.memory_dir)
 
     @staticmethod
+    def count_text_tokens(text: str) -> int:
+        cyrillic = sum('\u0400' <= ch <= '\u04ff' for ch in text)
+        return int(cyrillic / 2.5 + (len(text) - cyrillic) / 4)
+
+    @staticmethod
     def count_tokens(turns: list) -> int:
         total = 0
         for turn in turns:
@@ -169,18 +174,18 @@ class Memory:
                 continue
             content = turn.get("content")
             if isinstance(content, str):
-                total += len(content) // 4
+                total += Memory.count_text_tokens(content)
             elif isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
                         continue
                     if block.get("type") == "text":
-                        total += len(block["text"]) // 4
+                        total += Memory.count_text_tokens(block["text"])
                     else:
                         total += 258  # image_url (~85-765 токенов в зависимости от размера)
             for tc in turn.get("tool_calls", []):
                 fn = tc.get("function", {})
-                total += (len(fn.get("name", "")) + len(fn.get("arguments", ""))) // 4
+                total += Memory.count_text_tokens(fn.get("name", "") + fn.get("arguments", ""))
         return total
 
     def last_user_query(self) -> str:
