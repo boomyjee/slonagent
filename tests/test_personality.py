@@ -34,9 +34,10 @@ def make_agent(tmp_path):
     )
 
 
-async def make_provider(tmp_path):
+async def make_provider(tmp_path, thread_id=""):
     from src.memory.providers.personality import PersonalityProvider
     agent = make_agent(tmp_path)
+    agent.memory.thread_id = thread_id
     p = PersonalityProvider()
     p.register(agent)
     await p.start()
@@ -142,6 +143,20 @@ class TestPersonalityProvider:
         # Создаём новый провайдер — должен прочитать .active.json
         p2 = await make_provider(tmp_path)
         assert "hero" in p2._active
+
+    @pytest.mark.asyncio
+    async def test_threads_share_one_active_set(self, tmp_path):
+        # Тред — тот же агент с той же памятью: выбор в одном треде сразу виден в остальных.
+        main = await make_provider(tmp_path)
+        comic = await make_provider(tmp_path, thread_id="51b94962")
+        for name in ("comic", "shorts"):
+            main.create(name, name, "...")
+        main.load(["comic", "shorts"])
+        assert comic._active == ["comic", "shorts"]
+
+        comic.load(["comic"])
+        assert main._active == ["comic"]
+        assert "### [shorts]" not in await main.get_context_prompt()   # без рестарта: содержимое шортсов ушло из контекста
 
     @pytest.mark.asyncio
     async def test_replace_replaces_text(self, tmp_path):

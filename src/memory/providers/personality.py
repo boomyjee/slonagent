@@ -16,11 +16,19 @@ from src.memory.memory import Memory
 class PersonalityProvider(BaseProvider):
     COMMON_NAME = "common"
     COMMON_DESCRIPTION = "Общие важные факты, которые должны помниться всегда"
+    _active_by_file: dict[str, list[str]] = {}
 
     def __init__(self):
         super().__init__(consolidate_tokens=0)
         self._active_file: str = ""
-        self._active: list[str] = []
+
+    @property
+    def _active(self) -> list[str]:
+        return self._active_by_file[self._active_file]
+
+    @_active.setter
+    def _active(self, names: list[str]):
+        self._active_by_file[self._active_file] = names
 
     async def start(self):
         await super().start()
