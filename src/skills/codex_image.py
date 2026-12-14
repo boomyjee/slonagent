@@ -1,27 +1,32 @@
-from agent import Skill, Agent, tool
+from agent import Skill, tool
 from typing import Annotated
 import base64
 import contextlib
-import json
 import logging
 import os
+import tempfile
+import uuid
 
-from src.transport.base import BaseTransport
+from src.agent.backends.codex import http_client, stream_response
 
 log = logging.getLogger(__name__)
 
 
 class CodexImageSkill(Skill):
-    """Генерация изображений через image-модель OpenAI, проксированную codex'ом.
+    """Генерация изображений через image-модель OpenAI по подписке ChatGPT.
 
-    Доступна ЛЮБОМУ агенту (не только codex-форку): внутри поднимает
-    эфемерный one-shot codex-ход с включённым нативным image_generation.
-    Авторизацию/рефреш токена/эндпоинт целиком берёт на себя codex
-    app-server. Нативный хендлер кладёт результат генерации в память
-    эфемерного агента флагнутым (_codex_image_generation) tool-турном с
-    `saved_path` — мы оттуда забираем путь и отдаём картинку как обычный
-    tool-результат (картинка в чат + `_parts` в контекст вызывающей модели).
+    Доступна ЛЮБОМУ агенту (не только codex-форку): один запрос к модели со встроенным тулом
+    image_generation тем же путём, что у CodexBackend (вход и токен — codex CLI). Картинка приходит
+    прямо в ответе; отдаём её как обычный tool-результат (картинка в чат + `_parts` в контекст
+    вызывающей модели).
+
+    model — модель, которая ведёт запрос и зовёт встроенный тул генерации; саму картинку рисует
+    image-модель OpenAI.
     """
+
+    def __init__(self, model: str = "gpt-6.2-sol"):
+        super().__init__()
+        self._model = model
 
     @tool("Сгенерировать изображение по текстовому описанию через image-модель OpenAI (codex).")
     async def generate_image(
@@ -29,66 +34,45 @@ class CodexImageSkill(Skill):
         prompt: Annotated[str, "Подробное описание того, что должно быть на картинке."],
         filename: Annotated[str, "Имя файла или путь внутри контейнера (например '/workspace/art.png')."] = "generated_art.png",
     ) -> dict:
-        gen = Agent(
-            id="", model_name="", backend="codex",
-            backend_params={"enable_features": ["image_generation"]},
-            max_iterations=4, transport=BaseTransport(),
+        request_text = (
+            "Сгенерируй изображение инструментом image_generation. "
+            f"Описание: {prompt}\nСделай это один раз, ничего не уточняя."
         )
-        saved_path, revised = None, ""
+        body = {
+            "model": self._model, "reasoning": {"effort": "low"}, "tools": [{"type": "image_generation"}],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": request_text}]}],
+        }
+        generated = None
         try:
-            await gen.memory.add_turn({"role": "user", "content": (
-                "Сгенерируй изображение инструментом image_generation. "
-                f"Описание: {prompt}\nСделай это один раз, ничего не уточняя."
-            )})
-            # llm() ВОЗВРАЩАЕТ turns (в gen.memory их кладёт agent-loop, которого
-            # при прямом вызове нет). Нативный хендлер положил результат генерации
-            # флагнутым tool-турном с saved_path внутри.
-            turns = await gen.llm()
-            for t in (turns if isinstance(turns, list) else []):
-                if t.get("_codex_image_generation") and t.get("role") == "tool":
-                    data = json.loads(t.get("content") or "{}")
-                    saved_path = data.get("saved_path") or saved_path
-                    revised = data.get("revised_prompt") or revised
+            async with http_client() as client:
+                async for event in stream_response(client, body, str(uuid.uuid4())):
+                    item = event.get("item") or {}
+                    if event.get("type") == "response.output_item.done" and item.get("type") == "image_generation_call":
+                        generated = item
         except Exception as e:
             log.warning("[codex_image] generation failed: %s", e, exc_info=True)
             return {"error": f"Ошибка генерации: {e}"}
-        finally:
-            with contextlib.suppress(Exception):
-                await gen.close()
-
-        if not saved_path or not os.path.exists(saved_path):
+        if not generated or not generated.get("result"):
             return {"error": "codex не вернул изображение"}
+        b64 = generated["result"]
 
-        with open(saved_path, "rb") as f:
-            img = f.read()
-
-        # Кладём в workspace вызывающего агента (как NanoBanana). Нет sandbox —
-        # отдаём из codex'ова generated_images как есть.
+        # Кладём в workspace вызывающего агента (как NanoBanana). Нет sandbox — во временный файл,
+        # только чтобы показать в чате.
         container_path = filename if filename.startswith("/") else f"/workspace/{filename}"
         sandbox = self.agent.sandbox
         host_path = sandbox.resolve_path(container_path) if sandbox else None
-        if host_path:
-            os.makedirs(os.path.dirname(host_path), exist_ok=True)
-            with open(host_path, "wb") as f:
-                f.write(img)
-            deliver, shown = host_path, container_path
-        else:
-            deliver, shown = saved_path, saved_path
-
+        image_path = host_path or os.path.join(tempfile.gettempdir(), f"codex_image_{uuid.uuid4().hex}.png")
+        os.makedirs(os.path.dirname(image_path), exist_ok=True)
+        with open(image_path, "wb") as f:
+            f.write(base64.b64decode(b64))
         with contextlib.suppress(Exception):
-            await self.agent.transport.send_images([deliver])
+            await self.agent.transport.send_images([image_path])
+        if not host_path:
+            os.remove(image_path)
 
-        # Подчищаем исходник codex'а (~/.codex/generated_images/<thread>/…png) —
-        # данные уже в workspace + в _parts. Заодно сносим опустевшую папку треда.
-        if host_path:
-            with contextlib.suppress(OSError):
-                os.remove(saved_path)
-                os.rmdir(os.path.dirname(saved_path))
-
-        b64 = base64.b64encode(img).decode()
         return {
             "status": "success",
-            "message": f"Изображение сгенерировано (codex / OpenAI image): {revised or prompt}",
-            "container_path": shown,
+            "message": f"Изображение сгенерировано (codex / OpenAI image): {generated.get('revised_prompt') or prompt}",
+            **({"container_path": container_path} if host_path else {}),
             "_parts": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}],
         }
