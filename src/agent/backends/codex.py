@@ -276,8 +276,10 @@ class CodexBackend(BaseBackend):
                 items.append(event["item"])
             elif kind == "response.completed":
                 usage = event["response"].get("usage") or {}
-                log.info("[codex] ← вход %s (из кэша %s), выход %s", usage.get("input_tokens"),
-                         (usage.get("input_tokens_details") or {}).get("cached_tokens"), usage.get("output_tokens"))
+                input_tokens = usage.get("input_tokens") or 0
+                cached_tokens = (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0
+                log.info("[codex] ← вход %s (из кэша %s), выход %s", input_tokens, cached_tokens, usage.get("output_tokens"))
+                await self.report_cache(cached_tokens, input_tokens)
             elif kind == "response.incomplete":
                 raise BadFinishReason((event["response"].get("incomplete_details") or {}).get("reason"))
             elif kind in ("response.failed", "error"):

@@ -49,7 +49,7 @@ def make_backend(monkeypatch, replies, skills=None, expires_in=10 * 24 * 3600):
     agent = Agent(id="test", model_name="gpt-test", backend="codex", agent_dir=tempfile.mkdtemp(),
                   memory_compressor=PassthroughCompressor(), skills=skills or [])
     agent.transport = MagicMock()
-    for name in ("send_message", "send_thinking", "send_system_prompt"):
+    for name in ("send_message", "send_thinking", "send_system_prompt", "send_memory_info"):
         setattr(agent.transport, name, AsyncMock())
     requests = []
     queue = list(replies)
@@ -190,6 +190,59 @@ async def test_next_request_replays_the_stored_answer(monkeypatch):
 
     replayed = json.loads(requests[1].content)["input"]
     assert replayed[-2:] == [call, {"type": "function_call_output", "call_id": "call_9", "output": '{"rows": []}'}]
+
+
+# ─── кэш ─────────────────────────────────────────────────────────────────────
+
+def usage(input_tokens, cached):
+    return {"input_tokens": input_tokens, "input_tokens_details": {"cached_tokens": cached}, "output_tokens": 1}
+
+
+async def test_chat_is_told_when_the_cache_is_lost(monkeypatch):
+    answer = {"type": "response.output_text.delta", "delta": "ок"}
+    agent, backend, _ = make_backend(monkeypatch, [
+        sse(answer, completed(usage(9_000, 0))),         # новый разговор: кэшу взяться неоткуда
+        sse(answer, completed(usage(9_200, 8_960))),     # история выросла, начало из кэша
+        sse(answer, completed(usage(9_400, 9_088))),
+        sse(answer, completed(usage(9_600, 0))),         # начало изменилось или кэш истёк
+        sse(answer, completed(usage(9_800, 9_472))),
+    ])
+    agent.memory._turns.append({"role": "user", "content": "привет"})
+    notices = []
+    for _ in range(5):
+        await agent.llm()
+        notices.append([c.args[0] for c in agent.transport.send_memory_info.await_args_list])
+        agent.transport.send_memory_info.reset_mock()
+
+    assert notices == [[], [], [], ["⚠️ Кэш сброшен: заново прочитано 9 600 из 9 600 токенов"], []]
+
+
+async def test_first_request_after_restart_reports_a_cold_cache_only_for_an_ongoing_talk(monkeypatch):
+    answer = {"type": "response.output_text.delta", "delta": "ок"}
+    agent, backend, _ = make_backend(monkeypatch, [sse(answer, completed(usage(60_000, 0)))])
+    agent.memory._turns += [{"role": "user", "content": "вчера"}, {"role": "assistant", "content": "ответ"},
+                            {"role": "user", "content": "сегодня"}]
+
+    await agent.llm()
+
+    assert [c.args[0] for c in agent.transport.send_memory_info.await_args_list] == [
+        "⚠️ Кэш сброшен: заново прочитано 60 000 из 60 000 токенов"]
+
+
+async def test_partial_cache_loss_is_reported_too(monkeypatch):
+    # Сменился системный промпт: тулы в начале запроса остались в кэше, история прочитана заново.
+    answer = {"type": "response.output_text.delta", "delta": "ок"}
+    agent, backend, _ = make_backend(monkeypatch, [
+        sse(answer, completed(usage(50_000, 49_920))),
+        sse(answer, completed(usage(50_300, 2_048))),
+    ])
+    agent.memory._turns.append({"role": "user", "content": "привет"})
+
+    await agent.llm()
+    await agent.llm()
+
+    assert [c.args[0] for c in agent.transport.send_memory_info.await_args_list] == [
+        "⚠️ Кэш сброшен: заново прочитано 48 252 из 50 300 токенов"]
 
 
 # ─── ошибки и токен ──────────────────────────────────────────────────────────

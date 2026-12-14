@@ -728,6 +728,11 @@ class ClaudeBackend(BaseBackend):
                                  " (sub)" if is_sub else "",
                                  u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"),
                                  u.get("input_tokens"), u.get("output_tokens"))
+                        # У субагента свой контекст и свой кэш — с нашим не сравниваем.
+                        if not is_sub:
+                            cache_read = u.get("cache_read_input_tokens") or 0
+                            await self.report_cache(cache_read, cache_read + (u.get("cache_creation_input_tokens") or 0)
+                                                    + (u.get("input_tokens") or 0))
                     for block in message.content:
                         if isinstance(block, TextBlock):
                             if is_sub:
