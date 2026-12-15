@@ -83,7 +83,7 @@ async def test_completion_message_reaches_agent():
     assert sb.agent.processed == [[{"type": "text", "text": text}]]
     assert r["shell_id"] in text
     assert "exit_code=3" in text
-    assert "make all" in text
+    assert "make all" not in text
     assert "step 2 failed" in text
     assert sb._shell_watchers == {}
 

@@ -579,7 +579,7 @@ class SandboxSkill(Skill):
             # Тот же podman exec, что у обычной команды, только дожидается его не тул,
             # а _watch_shell.
             logging.info("[exec] background %s: %s", marker, command)
-            self._shell_watchers[marker] = asyncio.create_task(self._watch_shell(marker, command, timeout, docker_cmd))
+            self._shell_watchers[marker] = asyncio.create_task(self._watch_shell(marker, timeout, docker_cmd))
             return self._deliver_recreate_notice({"shell_id": marker, "log": log_path})
 
         logging.info("[exec] Запуск команды: %s", command)
@@ -642,7 +642,7 @@ class SandboxSkill(Skill):
             f"done"
         )
 
-    async def _watch_shell(self, shell_id: str, command: str, timeout: int, docker_cmd: list):
+    async def _watch_shell(self, shell_id: str, timeout: int, docker_cmd: list):
         """Дожидается фоновой команды и сообщает агенту о завершении — тем же путём,
         что cron. Отмена задачи (kill_shell, stop) сообщение не шлёт."""
         try:
@@ -656,7 +656,7 @@ class SandboxSkill(Skill):
             if timeout and proc.returncode == 124:
                 outcome = f"убита по таймауту {timeout} с"
             text = (
-                f"⚙️ Фоновая команда {shell_id} {outcome}, exit_code={proc.returncode}: {command}\n\n"
+                f"⚙️ Фоновая команда {shell_id} {outcome}, exit_code={proc.returncode}\n\n"
                 f"{(tail.stdout or proc.stderr)[-4000:]}"
             )
             await self.agent.transport.inject_message(text)
