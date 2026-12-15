@@ -15,6 +15,7 @@ import logging
 import os
 import re
 from datetime import datetime
+from pathlib import Path
 from agent import Skill, Agent
 from src.memory.memory import Memory
 from src.memory.providers.base import BaseProvider
@@ -736,8 +737,32 @@ class LogCompressor(BaseProvider):
             return text
         return text[:limit] + f"\n(...обрезано, больше {limit // 1000}к)"
 
+    _observed_cutoff_by_dir: dict[str, str] = {}
+
+    @property
+    def observed_cutoff(self) -> str:
+        md = self.agent.memory.memory_dir
+        if md not in self._observed_cutoff_by_dir:
+            path = Path(self.provider_dir) / "observed_cutoff"
+            try:
+                self._observed_cutoff_by_dir[md] = path.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                self._observed_cutoff_by_dir[md] = ""
+        return self._observed_cutoff_by_dir[md]
+
+    @observed_cutoff.setter
+    def observed_cutoff(self, value: str):
+        path = Path(self.provider_dir) / "observed_cutoff"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(value, encoding="utf-8")
+        tmp.replace(path)
+        self._observed_cutoff_by_dir[self.agent.memory.memory_dir] = value
+
     def copy_from(self, src_memory_dir: str):
         import shutil
+        super().copy_from(src_memory_dir)
+        self._observed_cutoff_by_dir.pop(self.agent.memory.memory_dir, None)
         src = os.path.join(src_memory_dir, "LOG.md")
         if os.path.exists(src):
             shutil.copy2(src, self._log_path())
@@ -757,8 +782,10 @@ class LogCompressor(BaseProvider):
         recent_size = 0
         seen_observed = False
         for turn in reversed(turns):
-            if turn.get("_observed"):
-                seen_observed = True
+            if not seen_observed and self.observed_cutoff:
+                ts = turn.get("_timestamp")
+                seen_observed = ts and ts <= self.observed_cutoff
+
             if seen_observed:
                 cost = Memory.count_tokens([turn])
                 if recent_size + cost > self._max_recent_turns_tokens:  break
@@ -774,22 +801,17 @@ class LogCompressor(BaseProvider):
         # ход, ни молчать — чистим буфер прогресса и честно сообщаем юзеру (иначе
         # LLM-фейл маскируется под «Observer вернул пусто», а прочий — под тишину).
         try:
-            await self._observe(turns, cutoff)
+            await self._observe(turns)
         except Exception as e:
             log.warning("[LogCompressor] consolidate failed: %s", e, exc_info=True)
             self._memo_lines = []
             await self.send_memory_info(f"Не смог обновить память: {e}", final=True)
+        finally:
+            if cutoff:
+                self.observed_cutoff = cutoff
 
-    async def _observe(self, turns: list, cutoff: str = "") -> None:
-        if cutoff:
-            for t in self.agent.memory._turns:
-                ts = t.get("_timestamp", "")
-                if ts and ts <= cutoff:
-                    t["_observed"] = True
-            self.agent.memory.save()
-
-        if not turns:
-            return
+    async def _observe(self, turns: list) -> None:
+        if not turns: return
 
         by_thread = {}
         for turn in turns:

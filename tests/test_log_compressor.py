@@ -33,14 +33,14 @@ class PassthroughCompressor(BaseProvider):
     async def compress(self, turns): return turns
 
 
-def make_agent(tmp_path):
+def make_agent(tmp_path, thread_id=""):
     from agent import Agent
     return Agent(
         id="test",
         model_name="test",
         api_key="test",
         base_url="http://test",
-        agent_dir=str(tmp_path),
+        agent_dir=str(tmp_path), thread_id=thread_id,
         memory_compressor=PassthroughCompressor(),
     )
 
@@ -49,7 +49,8 @@ def make_turns(n: int, chars: int = 1000) -> list:
     turns = []
     for i in range(n):
         role = "user" if i % 2 == 0 else "assistant"
-        turns.append({"role": role, "content": [{"type": "text", "text": "x" * chars}] if role == "user" else "x" * chars})
+        content = [{"type": "text", "text": "x" * chars}] if role == "user" else "x" * chars
+        turns.append({"role": role, "content": content, "_timestamp": f"2025-01-01T00:00:00.{i:06d}+00:00"})
     return turns
 
 
@@ -211,8 +212,8 @@ class TestAddRelativeTime:
 
 class TestLogCompressorCompress:
 
-    def _make_compressor(self, tmp_path, **kwargs):
-        agent = make_agent(tmp_path)
+    def _make_compressor(self, tmp_path, thread_id="", **kwargs):
+        agent = make_agent(tmp_path, thread_id)
         c = LogCompressor(
             model_name="test", api_key="test", base_url="http://test",
             recent_tokens=kwargs.get("recent_tokens", 100),
@@ -227,7 +228,8 @@ class TestLogCompressorCompress:
     @pytest.mark.asyncio
     async def test_keeps_all_turns_when_all_unobserved(self, tmp_path):
         c = self._make_compressor(tmp_path)
-        turns = make_turns(6, chars=500)  # все unobserved
+        turns = make_turns(6, chars=500)
+        turns[-1]["_observed"] = True  # старые метки без cutoff больше не обрезают историю
         result = await c.compress(turns)
         assert result == turns
 
@@ -235,31 +237,36 @@ class TestLogCompressorCompress:
     async def test_trims_observed_to_recent_budget(self, tmp_path):
         c = self._make_compressor(tmp_path, recent_tokens=50, min_recent_turns=1)
         turns = make_turns(10, chars=500)
-        for t in turns:
-            t["_observed"] = True
+        c.observed_cutoff = turns[-1]["_timestamp"]
         result = await c.compress(turns)
-        assert 1 <= len(result) < len(turns)
-        assert result == turns[-len(result):]
+        assert result == turns[-1:]
 
     @pytest.mark.asyncio
     async def test_min_recent_turns_floor(self, tmp_path):
         c = self._make_compressor(tmp_path, recent_tokens=1, min_recent_turns=3)
         turns = make_turns(6, chars=200)
-        for t in turns:
-            t["_observed"] = True
+        c.observed_cutoff = turns[-1]["_timestamp"]
         result = await c.compress(turns)
-        assert len(result) >= 3
+        assert result == turns[-3:]
 
     @pytest.mark.asyncio
     async def test_unobserved_kept_beyond_recent_budget(self, tmp_path):
         c = self._make_compressor(tmp_path, recent_tokens=50, min_recent_turns=0)
         turns = make_turns(10, chars=500)
-        # старые observed, новые unobserved
-        for t in turns[:6]:
-            t["_observed"] = True
+        c.observed_cutoff = turns[5]["_timestamp"]
         result = await c.compress(turns)
-        # 4 unobserved обязательно в keep, observed — по бюджету
-        assert all(t in result for t in turns[6:])
+        assert result == turns[6:]
+
+    @pytest.mark.asyncio
+    async def test_shared_cutoff_across_threads(self, tmp_path):
+        writer = self._make_compressor(tmp_path)
+        reader = self._make_compressor(tmp_path, thread_id="other", recent_tokens=0, min_recent_turns=0)
+        turns = make_turns(4)
+        assert await reader.compress(turns) == turns
+        await writer._consolidate([], cutoff=turns[1]["_timestamp"])
+        assert await reader.compress(turns) == turns[2:]
+        writer.observed_cutoff = turns[2]["_timestamp"]
+        assert await reader.compress(turns) == turns[3:]
 
     @pytest.mark.asyncio
     async def test_observation_message_filtered(self, tmp_path):
@@ -331,36 +338,32 @@ class TestLogCompressorConsolidate:
                 "_timestamp": "2025-01-01T00:00:00"}
         c.agent.memory._turns.append(turn)
         await c.add_turn(turn)
-        assert turn["_observed"] is True
+        assert c.observed_cutoff == turn["_timestamp"]
+        assert "_observed" not in turn
         c._run_observer.assert_not_awaited()
         c.agent.transport.send_memory_info.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_observer_empty_does_nothing(self, tmp_path, monkeypatch):
+    async def test_empty_observer_advances_cutoff(self, tmp_path, monkeypatch):
         c = self._make_compressor(tmp_path)
         self._mock_llm(c, "", monkeypatch)
         turns = make_turns(4, chars=200)
-        for i, t in enumerate(turns):
-            t["_timestamp"] = f"2025-01-01T00:00:0{i}"
         c.agent.memory._turns.extend(turns)
         await c._consolidate(turns, cutoff=turns[-1]["_timestamp"])
         # LOG.md не появился — observer вернул пусто
         assert not os.path.exists(c._log_path())
-        # Турны всё равно помечены _observed: pending уже очищен BaseProvider'ом
-        # до вызова _consolidate, не пометить = сделать зомби.
-        assert all(t.get("_observed") for t in c.agent.memory._turns)
+        assert c.observed_cutoff == turns[-1]["_timestamp"]
 
     @pytest.mark.asyncio
-    async def test_observer_writes_log_and_marks_observed(self, tmp_path, monkeypatch):
+    async def test_observer_writes_log_and_cutoff(self, tmp_path, monkeypatch):
         c = self._make_compressor(tmp_path)
         self._mock_llm(c, "<observations>\n* 🔴 hello\n</observations>", monkeypatch)
         turns = make_turns(4, chars=200)
-        for i, t in enumerate(turns):
-            t["_timestamp"] = f"2025-01-01T00:00:0{i}"
         c.agent.memory._turns.extend(turns)
         await c._consolidate(turns, cutoff=turns[-1]["_timestamp"])
         assert os.path.exists(c._log_path())
-        assert all(t.get("_observed") for t in c.agent.memory._turns)
+        assert c.observed_cutoff == turns[-1]["_timestamp"]
+        assert not any("_observed" in t for t in turns)
         log_content = c._read_log()
         assert "hello" in log_content
 
