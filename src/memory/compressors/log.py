@@ -9,6 +9,7 @@ compress(turns) → recent_turns. Старые сообщения уплотня
 В контекст LLM наблюдения попадают через get_context_prompt — оба бэкенда
 зовут его в общем skill-loop системного промпта.
 """
+import asyncio
 import difflib
 import json
 import logging
@@ -737,6 +738,7 @@ class LogCompressor(BaseProvider):
             return text
         return text[:limit] + f"\n(...обрезано, больше {limit // 1000}к)"
 
+    _observe_locks: dict[str, asyncio.Lock] = {}
     _observed_cutoff_by_dir: dict[str, str] = {}
 
     @property
@@ -797,18 +799,18 @@ class LogCompressor(BaseProvider):
         return kept
 
     async def _consolidate(self, turns: list, cutoff: str = "") -> None:
-        # Консолидация синхронна (компрессор держит луп); фейл не должен ни ронять
-        # ход, ни молчать — чистим буфер прогресса и честно сообщаем юзеру (иначе
-        # LLM-фейл маскируется под «Observer вернул пусто», а прочий — под тишину).
-        try:
-            await self._observe(turns)
-        except Exception as e:
-            log.warning("[LogCompressor] consolidate failed: %s", e, exc_info=True)
-            self._memo_lines = []
-            await self.send_memory_info(f"Не смог обновить память: {e}", final=True)
-        finally:
-            if cutoff:
-                self.observed_cutoff = cutoff
+        async def run():
+            async with self._observe_locks.setdefault(self.agent.memory.memory_dir, asyncio.Lock()):
+                try:
+                    await self._observe(turns)
+                except Exception as e:
+                    log.warning("[LogCompressor] consolidate failed: %s", e, exc_info=True)
+                    self._memo_lines = []
+                    await self.send_memory_info(f"Не смог обновить память: {e}", final=True)
+                finally:
+                    if cutoff:
+                        self.observed_cutoff = cutoff
+        asyncio.create_task(run())
 
     async def _observe(self, turns: list) -> None:
         if not turns: return

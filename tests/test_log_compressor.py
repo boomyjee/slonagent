@@ -4,10 +4,11 @@
 Запуск:
     venv\\Scripts\\python -m pytest tests/test_log_compressor.py -v
 """
+import asyncio
 import os
 import sys
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -43,6 +44,14 @@ def make_agent(tmp_path, thread_id=""):
         agent_dir=str(tmp_path), thread_id=thread_id,
         memory_compressor=PassthroughCompressor(),
     )
+
+
+async def wait_for_observation(start):
+    # Ждём только задачи, запущенные компрессором, не меняя asyncio в остальных модулях.
+    with patch("src.memory.compressors.log.asyncio", wraps=asyncio) as aio:
+        async with asyncio.TaskGroup() as tasks:
+            aio.create_task.side_effect = tasks.create_task
+            await start
 
 
 def make_turns(n: int, chars: int = 1000) -> list:
@@ -263,7 +272,7 @@ class TestLogCompressorCompress:
         reader = self._make_compressor(tmp_path, thread_id="other", recent_tokens=0, min_recent_turns=0)
         turns = make_turns(4)
         assert await reader.compress(turns) == turns
-        await writer._consolidate([], cutoff=turns[1]["_timestamp"])
+        await wait_for_observation(writer._consolidate([], cutoff=turns[1]["_timestamp"]))
         assert await reader.compress(turns) == turns[2:]
         writer.observed_cutoff = turns[2]["_timestamp"]
         assert await reader.compress(turns) == turns[3:]
@@ -337,7 +346,7 @@ class TestLogCompressorConsolidate:
         turn = {"role": "assistant", "content": "anonymous", "_anonymous": True,
                 "_timestamp": "2025-01-01T00:00:00"}
         c.agent.memory._turns.append(turn)
-        await c.add_turn(turn)
+        await wait_for_observation(c.add_turn(turn))
         assert c.observed_cutoff == turn["_timestamp"]
         assert "_observed" not in turn
         c._run_observer.assert_not_awaited()
@@ -349,7 +358,7 @@ class TestLogCompressorConsolidate:
         self._mock_llm(c, "", monkeypatch)
         turns = make_turns(4, chars=200)
         c.agent.memory._turns.extend(turns)
-        await c._consolidate(turns, cutoff=turns[-1]["_timestamp"])
+        await wait_for_observation(c._consolidate(turns, cutoff=turns[-1]["_timestamp"]))
         # LOG.md не появился — observer вернул пусто
         assert not os.path.exists(c._log_path())
         assert c.observed_cutoff == turns[-1]["_timestamp"]
@@ -360,7 +369,7 @@ class TestLogCompressorConsolidate:
         self._mock_llm(c, "<observations>\n* 🔴 hello\n</observations>", monkeypatch)
         turns = make_turns(4, chars=200)
         c.agent.memory._turns.extend(turns)
-        await c._consolidate(turns, cutoff=turns[-1]["_timestamp"])
+        await wait_for_observation(c._consolidate(turns, cutoff=turns[-1]["_timestamp"]))
         assert os.path.exists(c._log_path())
         assert c.observed_cutoff == turns[-1]["_timestamp"]
         assert not any("_observed" in t for t in turns)
@@ -377,7 +386,7 @@ class TestLogCompressorConsolidate:
             {"role": "user", "content": "c", "_thread_id": "t2"},
             {"role": "assistant", "content": "d", "_thread_id": "t2"},
         ]
-        await c._consolidate(turns)
+        await wait_for_observation(c._consolidate(turns))
         log_content = c._read_log()
         assert '<thread id="t1">' in log_content
         assert '<thread id="t2">' in log_content
@@ -396,7 +405,7 @@ class TestLogCompressorConsolidate:
         turns = make_turns(4)
         for turn, tid in zip(turns, ["", "t1", "", "t2"]):
             turn["_thread_id"] = tid
-        await c._consolidate(turns)
+        await wait_for_observation(c._consolidate(turns))
 
         assert events[:-1] == ["Наблюдаю за 4 сообщениями (main, t1, t2)…", "observer", "observer", "observer"]
         assert events[-1] == "Новые наблюдения:\n" + c._read_log()
@@ -415,7 +424,7 @@ class TestLogCompressorConsolidate:
 
         fake = self._mock_llm(c, "", monkeypatch)
         fake.llm = AsyncMock(side_effect=side_effect)
-        await c._consolidate(make_turns(4, chars=200))
+        await wait_for_observation(c._consolidate(make_turns(4, chars=200)))
 
         assert call_count == 2
         assert "condensed" in c._read_log()
@@ -459,7 +468,7 @@ class TestLogCompressorConsolidate:
 
         fake = self._mock_llm(c, "", monkeypatch)
         fake.llm = AsyncMock(side_effect=side_effect)
-        await c._consolidate(make_turns(4, chars=200))
+        await wait_for_observation(c._consolidate(make_turns(4, chars=200)))
 
         # 1 observer + 5 reflector (уровни 0→1→2→3→4)
         assert call_count == 6
@@ -508,7 +517,7 @@ class TestLogCompressorIntegrationOpenAI:
         )
         c.register(make_agent(tmp_path))
 
-        await c._consolidate(list(_REAL_DIALOG))
+        await wait_for_observation(c._consolidate(list(_REAL_DIALOG)))
 
         log = c._read_log()
         assert log, "LOG.md пустой"
@@ -537,7 +546,7 @@ class TestLogCompressorIntegrationClaude:
         c.register(make_agent(tmp_path))
 
         # _generate сам закрывает свои эфемерные суб-агенты в finally.
-        await c._consolidate(list(_REAL_DIALOG))
+        await wait_for_observation(c._consolidate(list(_REAL_DIALOG)))
 
         log = c._read_log()
         assert log, "LOG.md пустой"
