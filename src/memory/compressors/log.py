@@ -782,16 +782,20 @@ class LogCompressor(BaseProvider):
                     t["_observed"] = True
             self.agent.memory.save()
 
+        if not turns:
+            return
+
         by_thread = {}
         for turn in turns:
             by_thread.setdefault(turn.get("_thread_id", ""), []).append(turn)
+
+        labels = ", ".join(tid or "main" for tid in by_thread)
+        await self.send_memory_info(f"Наблюдаю за {len(turns)} сообщениями ({labels})…", final=True)
 
         existing_observations = self._read_log()
 
         new_obs_parts = []
         for tid, thread_turns in by_thread.items():
-            label = f"thread {tid}" if tid else "default"
-            await self.send_memory_info(f"Наблюдаю за {len(thread_turns)} сообщениями ({label})…")
             obs = await self._run_observer(thread_turns, existing_observations)
             if not obs:
                 continue

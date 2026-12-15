@@ -322,6 +322,20 @@ class TestLogCompressorConsolidate:
         return fake
 
     @pytest.mark.asyncio
+    async def test_anonymous_only_marks_cutoff_without_notifications(self, tmp_path, monkeypatch):
+        c = self._make_compressor(tmp_path)
+        await c.start()
+        monkeypatch.setattr(c.agent.transport, "send_memory_info", AsyncMock())
+        monkeypatch.setattr(c, "_run_observer", AsyncMock())
+        turn = {"role": "assistant", "content": "anonymous", "_anonymous": True,
+                "_timestamp": "2025-01-01T00:00:00"}
+        c.agent.memory._turns.append(turn)
+        await c.add_turn(turn)
+        assert turn["_observed"] is True
+        c._run_observer.assert_not_awaited()
+        c.agent.transport.send_memory_info.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_observer_empty_does_nothing(self, tmp_path, monkeypatch):
         c = self._make_compressor(tmp_path)
         self._mock_llm(c, "", monkeypatch)
@@ -364,6 +378,25 @@ class TestLogCompressorConsolidate:
         log_content = c._read_log()
         assert '<thread id="t1">' in log_content
         assert '<thread id="t2">' in log_content
+
+    @pytest.mark.asyncio
+    async def test_one_start_before_observers_and_one_final_report(self, tmp_path, monkeypatch):
+        c = self._make_compressor(tmp_path)
+        events = []
+        monkeypatch.setattr(c.agent.transport, "send_memory_info", AsyncMock(side_effect=events.append))
+
+        async def observe(group, existing):
+            events.append("observer")
+            return "obs"
+
+        monkeypatch.setattr(c, "_run_observer", observe)
+        turns = make_turns(4)
+        for turn, tid in zip(turns, ["", "t1", "", "t2"]):
+            turn["_thread_id"] = tid
+        await c._consolidate(turns)
+
+        assert events[:-1] == ["Наблюдаю за 4 сообщениями (main, t1, t2)…", "observer", "observer", "observer"]
+        assert events[-1] == "Новые наблюдения:\n" + c._read_log()
 
     @pytest.mark.asyncio
     async def test_reflector_triggered_when_obs_exceed_threshold(self, tmp_path, monkeypatch):
