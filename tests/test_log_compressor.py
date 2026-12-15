@@ -418,23 +418,29 @@ class TestLogCompressorConsolidate:
         assert "condensed" in c._read_log()
 
     @pytest.mark.asyncio
-    async def test_reflector_keeps_original_limit_on_retry(self, tmp_path, monkeypatch):
+    async def test_reflector_keeps_original_ask_and_limit_on_retry(self, tmp_path, monkeypatch):
         c = self._make_compressor(tmp_path, reflect_after=50)
         generate = AsyncMock(side_effect=[f"<observations>\n{'x' * (4*n)}\n</observations>" for n in (30, 22)])
         monkeypatch.setattr(c, "_generate", generate)
-        assert await c._run_reflector("x" * 200) == "x" * 88  # 50 → 30 → 22, лимит 25, а не 15
+        assert await c._run_reflector("x" * 200) == "x" * 88  # 50 → 30 → 22: просим 15, принимаем до 25
         assert generate.await_count == 2
         for call in generate.await_args_list:
-            assert "at or below 25 tokens" in call.args[2]
+            assert "at or below 15 tokens" in call.args[2]
+            assert "25 tokens" not in call.args[2]
 
     @pytest.mark.asyncio
     async def test_reflector_accepts_exact_custom_limit(self, monkeypatch):
-        c = LogCompressor(model_name="test", reflect_max_ratio=0.25)
+        c = LogCompressor(model_name="test", reflect_ask_ratio=0.2, reflect_max_ratio=0.25)
         generate = AsyncMock(return_value="<observations>\n" + "я" * 25 + "\n</observations>")
         monkeypatch.setattr(c, "_generate", generate)
         assert await c._run_reflector("я" * 100) == "я" * 25  # 40 → 10
         generate.assert_awaited_once()
-        assert "at or below 10 tokens" in generate.await_args.args[2]
+        assert "at or below 8 tokens" in generate.await_args.args[2]
+
+    @pytest.mark.parametrize("ask, limit", [(0, 0.5), (0.6, 0.5), (0.3, 1.1)])
+    def test_invalid_reflector_ratios(self, ask, limit):
+        with pytest.raises(ValueError, match="reflect_ask_ratio"):
+            LogCompressor(model_name="test", reflect_ask_ratio=ask, reflect_max_ratio=limit)
 
     @pytest.mark.asyncio
     async def test_reflector_escalates_compression_level(self, tmp_path, monkeypatch):

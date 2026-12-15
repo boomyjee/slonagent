@@ -702,11 +702,13 @@ class LogCompressor(BaseProvider):
                  max_recent_turns_tokens: int = 50_000,
                  compress_after_tokens: int = 30_000,
                  reflect_after_tokens: int  = 40_000,
-                 reflect_max_ratio: float   = 0.5):
+                 reflect_max_ratio: float   = 0.5,
+                 reflect_ask_ratio: float   = 0.3):
         super().__init__(consolidate_tokens=compress_after_tokens)
-        if not 0 < reflect_max_ratio <= 1:
-            raise ValueError("reflect_max_ratio must be in (0, 1]")
+        if not 0 < reflect_ask_ratio <= reflect_max_ratio <= 1:
+            raise ValueError("Expected 0 < reflect_ask_ratio <= reflect_max_ratio <= 1")
         self._reflect_after_tokens  = reflect_after_tokens
+        self._reflect_ask_ratio     = reflect_ask_ratio
         self._reflect_max_ratio     = reflect_max_ratio
         self._recent_tokens         = recent_tokens
         self._min_recent_turns      = min_recent_turns
@@ -969,16 +971,18 @@ class LogCompressor(BaseProvider):
             log.warning("[LogCompressor] Observer response has no <observations>: %r", response[:500])
         return observations
 
-    async def _run_reflector(self, observations: str, compression_level: int = 0, limit: int | None = None) -> str:
+    async def _run_reflector(self, observations: str, compression_level: int = 0, initial_tokens: int | None = None) -> str:
         orig_tokens = Memory.count_text_tokens(observations)
-        if limit is None:  # Один предел на все проходы, от объёма до первого сжатия.
-            limit = int(orig_tokens * self._reflect_max_ratio)
+        if initial_tokens is None:
+            initial_tokens = orig_tokens
+        ask = int(initial_tokens * self._reflect_ask_ratio)
+        limit = int(initial_tokens * self._reflect_max_ratio)
         await self.send_memory_info(f"Сжимаю наблюдения (уровень {compression_level})…")
         user_prompt = (
             f"## OBSERVATIONS TO REFLECT ON\n\n{observations}\n\n---\n\n"
             "Please analyze these observations and produce a refined, condensed version "
             "that will become the assistant's entire memory going forward.\n"
-            f"This input is about {orig_tokens} tokens. Keep <observations> at or below {limit} tokens. "
+            f"This input is about {orig_tokens} tokens. Keep <observations> at or below {ask} tokens. "
             "This is a ceiling, not a target. Compress further if you can preserve all important information."
         )
         if compression_level > 0:
@@ -1011,4 +1015,4 @@ class LogCompressor(BaseProvider):
 
         log.warning("[LogCompressor] Still above %d tokens, escalating level %d → %d",
                      limit, compression_level, compression_level + 1)
-        return await self._run_reflector(reflected, compression_level + 1, limit)
+        return await self._run_reflector(reflected, compression_level + 1, initial_tokens)
