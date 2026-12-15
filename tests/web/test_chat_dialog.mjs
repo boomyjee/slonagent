@@ -177,6 +177,19 @@ test('on_tool_result attaches to the latest unresolved tool call by name', async
     assert.equal(dialog.state.messages[1].result, 'contents-of-b');
 });
 
+test('expanded tool displays server text verbatim, not parsed as JSON or HTML', async () => {
+    const { dialog, container } = mount();
+    const result = '["<b>hello</b>",0]';
+    await fire(dialog,
+        ev('on_tool_call', { name: 'read_file', args: { path: '/dir/a.txt' } }),
+        ev('on_tool_result', { name: 'read_file', result }),
+    );
+    assert.match(container.querySelector('.hdr').textContent, /a\.txt/);
+    fireMouse(container.querySelector('.hdr'), 'click');
+    await flush();
+    assert.equal(container.querySelector('.result').textContent, result);
+});
+
 test('on_tool_result with nothing pending is a no-op', async () => {
     const { dialog } = mount();
     await fire(dialog, ev('on_tool_call', { name: 'foo', args: {} }));
@@ -392,6 +405,8 @@ test('componentDidMount fetches /api/history and replays events into state', asy
     const events = [
         { method: 'inject_message', text: 'historical 1' },
         { method: 'send_message',   text: 'historical reply', final: true },
+        { method: 'on_tool_call', name: 'exec', args: {} },
+        { method: 'on_tool_result', name: 'exec', result: { stdout: 'hello', exit_code: 0 } },
     ];
     globalThis.fetch = async (url) => {
         calls.push(url);
@@ -403,9 +418,12 @@ test('componentDidMount fetches /api/history and replays events into state', asy
         for (let i = 0; i < 10; i++) await flush();
         assert.equal(calls.length, 1);
         assert.match(calls[0], /api\/history\?thread_id=abc/);
-        assert.equal(dialog.state.messages.length, 2);
+        assert.equal(dialog.state.messages.length, 3);
         assert.match(container.textContent, /historical 1/);
         assert.match(container.textContent, /historical reply/);
+        fireMouse(container.querySelector('.hdr'), 'click');
+        await flush();
+        assert.equal(container.querySelector('.result').textContent, '{"stdout":"hello","exit_code":0}');
     } finally {
         globalThis.fetch = async () => mockResponse({ events: [] });
     }
@@ -425,7 +443,7 @@ test('full conversation: user → thinking → tool → assistant stream', async
         ev('process_message',  { content_parts: [{ type: 'text', text: 'List files' }] }),
         ev('send_thinking',    { text: 'thinking...', stream_id: 10, final: true }),
         ev('on_tool_call',     { name: 'ls', args: { path: '/' } }),
-        ev('on_tool_result',   { name: 'ls', result: ['a', 'b'] }),
+        ev('on_tool_result',   { name: 'ls', result: 'a\nb' }),
         ev('send_message',     { text: 'Found ',        stream_id: 11, final: false }),
         ev('send_message',     { text: 'Found 2 files.', stream_id: 11, final: true  }),
     );

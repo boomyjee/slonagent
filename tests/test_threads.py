@@ -440,6 +440,25 @@ class TestWebForkPersistence:
         with open(thread_path) as f: assert "from-abc" in f.read()
 
     @pytest.mark.asyncio
+    async def test_tool_preview_live_and_history(self, tmp_path):
+        agent = _real_agent(tmp_path)
+        web = _NoMountTransport()
+        web.agent, web.fork = agent, _NoMountFork(ref_agent=agent)
+        raw = {"stdout": "hello", "stderr": "", "exit_code": 0}
+        expected = "[stdout]\nhello\n[exit_code]\n0"
+        await web.on_tool_result("exec", raw)
+        assert web.fork.replay_transport[-1]["result"] == expected
+        response = await web.fork._api_history()
+        assert json.loads(response.body)["events"][0]["result"] == expected
+
+    def test_preview_keeps_tail_and_only_attachment_types(self):
+        raw = {"_parts": [{"type": "image_url", "data": "secret"}], "log": "x" * 500, "exit_code": 3}
+        preview = BaseTransport._preview_tool_result(raw, limit=120)
+        assert len(preview) == 120 and preview.endswith("[exit_code]\n3")
+        assert "image_url" in preview and "secret" not in preview
+        assert raw["_parts"][0]["data"] == "secret"
+
+    @pytest.mark.asyncio
     async def test_history_survives_fork_recreation(self, tmp_path):
         # Симулирует рестарт slonagent: пишем события, форк уничтожаем, новый
         # форк должен отдать ту же историю через /api/history (загрузка с диска).

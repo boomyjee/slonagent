@@ -573,12 +573,7 @@ class TelegramTransport(BaseTransport):
         self._tool_msg = await self._send(f"<blockquote expandable>{self._tool_call_text}</blockquote>", parse_mode="HTML")
 
     async def on_tool_result(self, name: str, result):
-        if isinstance(result, dict):
-            parts = [f"<b>[{html.escape(k)}]</b>\n{html.escape(str(v))}" for k, v in result.items() if v not in (None, "", [], {})]
-            result_text = "\n".join(parts) if parts else "(пусто)"
-        else:
-            result_text = html.escape(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2))
-        result_text = result_text[:2000]
+        result_text = html.escape(self._preview_tool_result(result))
         if self._tool_msg:
             await self._edit(
                 self._tool_msg,

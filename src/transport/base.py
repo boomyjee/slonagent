@@ -1,3 +1,4 @@
+import json
 import logging
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,38 @@ class BaseTransport:
 
     async def on_tool_call(self, name: str, args: dict):
         pass
+
+    @staticmethod
+    def _preview_tool_result(result, limit: int = 2000) -> str:
+        def text(value):
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+
+        # Claude может вернуть JSON строкой.
+        if isinstance(result, str) and result.startswith(("{", "[")):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                pass
+        if isinstance(result, dict):
+            lines = []
+            for key, value in result.items():
+                if value in (None, "", [], {}):
+                    continue
+                if key == "_parts":
+                    value = [p.get("type", "?") if isinstance(p, dict) else p for p in value]
+                lines.append(f"[{key}]\n{text(value)}")
+            output = "\n".join(lines) or "(empty)"
+        else:
+            output = text(result)
+
+        # В конце обычно ошибка и код возврата.
+        if len(output) <= limit:
+            return output
+        gap = "\n… [...] …\n"
+        if limit <= len(gap):
+            return output[:max(0, limit)]
+        tail = min(limit // 4, limit - len(gap))
+        return output[:limit - tail - len(gap)] + gap + output[-tail:]
 
     async def on_tool_result(self, name: str, result):
         pass

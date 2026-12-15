@@ -73,7 +73,7 @@ class WebTransport(BaseTransport):
         await self._transport_event("on_tool_call", name=name, args={k: str(v) for k, v in args.items()})
 
     async def on_tool_result(self, name: str, result):
-        await self._transport_event("on_tool_result", name=name, result=result)
+        await self._transport_event("on_tool_result", name=name, result=self._preview_tool_result(result))
 
     async def send_processing(self, active: bool):
         await self._transport_event("send_processing", active=active)

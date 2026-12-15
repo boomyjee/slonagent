@@ -380,7 +380,8 @@ export class ChatDialog extends Component {
                 x.kind === 'tool' && x.name === ev.name && x.result == null);
             if (i < 0) return state;
             const messages = state.messages.slice();
-            messages[i] = { ...messages[i], result: ev.result };
+            const result = typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result);
+            messages[i] = { ...messages[i], result };
             return { ...state, messages };
         }
         if (m === 'send_system_prompt') {
@@ -744,22 +745,6 @@ export class ChatDialog extends Component {
         return Object.entries(args).map(([k, v]) => `${k}: ${fmt(v)}`).join('\n');
     }
 
-    _formatResult(result) {
-        if (result == null) return null;
-        if (typeof result === 'string') {
-            if (result.startsWith('{') || result.startsWith('[')) {
-                try { result = JSON.parse(result); } catch { return result; }
-            } else return result;
-        }
-        if (typeof result === 'object' && !Array.isArray(result)) {
-            return Object.entries(result)
-                .filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
-                .map(([k, v]) => `[${k}]\n${typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v)}`)
-                .join('\n') || '(empty)';
-        }
-        return JSON.stringify(result, null, 2);
-    }
-
     render({ connected, className }, { input, expanded, messages }) {
         return html`
             <div class="${cl.dialog} ${className || ''}">
@@ -790,7 +775,6 @@ export class ChatDialog extends Component {
                         if (m.kind === 'tool') {
                             const open = expanded[i];
                             const argsText = this._formatArgs(m.args);
-                            const resultText = this._formatResult(m.result);
                             const path = ChatDialog._toolPath(m.args);
                             const comments = m.name === 'sandbox_exec' && !open
                                 ? ChatDialog._bashComments(m.args?.command) : '';
@@ -803,7 +787,7 @@ export class ChatDialog extends Component {
                                     </div>
                                     ${comments && html`<div class="comments">${comments}</div>`}
                                     ${open && argsText && html`<div class="body">${argsText}</div>`}
-                                    ${open && resultText && html`<div class="result">${resultText}</div>`}
+                                    ${open && m.result && html`<div class="result">${m.result}</div>`}
                                 </div>
                             `;
                         }
