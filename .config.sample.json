@@ -47,7 +47,8 @@
             "model_name": "gemini-3-flash-preview",
             "recent_tokens": 8000,
             "compress_after_tokens": 30000,
-            "reflect_after_tokens": 40000
+            "reflect_after_tokens": 40000,
+            "reflect_max_ratio": 0.5
         },
         "memory_providers": {
             "fact": {
