@@ -155,6 +155,9 @@ class Memory:
             if isinstance(c, str):
                 return c.strip()
             if isinstance(c, list):
+                # Вложения от инструментов тоже приходят с ролью user.
+                if c and all(isinstance(p, dict) and "_tool_call_id" in p for p in c):
+                    continue
                 return " ".join(p.get("text", "") for p in c
                                 if isinstance(p, dict) and "text" in p).strip()
             return ""

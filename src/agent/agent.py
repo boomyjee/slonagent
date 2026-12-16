@@ -542,7 +542,9 @@ class Agent:
                 if self.transport.get_agent() is not self: self.transport.set_agent(self)
             if emit_transport_events:
                 await self.transport.on_tool_result(name, result)
-            extra_parts.extend(result.pop("_parts", []) if isinstance(result, dict) else [])
+            if isinstance(result, dict):
+                for part in result.pop("_parts", []):
+                    extra_parts.append({**part, "_tool_call_id": fc["id"]})
             tool_turns.append({
                 "role": "tool", "tool_call_id": fc["id"], "name": name,
                 "content": json.dumps(result if isinstance(result, dict) else {"result": result}, ensure_ascii=False),

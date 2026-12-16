@@ -382,6 +382,25 @@ class TestAgentLoop:
 
 class TestMemoryStorage:
 
+    async def test_last_user_query_skips_tool_images_but_not_user_images(self, tmp_path):
+        agent = Agent(id="test", model_name="test", backend="echo", agent_dir=str(tmp_path))
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        skill = MagicMock()
+        skill.get_tools.return_value = [{"function": {"name": "read"}}]
+        skill.dispatch_tool_call = AsyncMock(side_effect=[{"_parts": [image, image]}, {"_parts": [image]}])
+        agent.skills.append(skill)
+        calls = [{"id": name, "function": {"name": "read"}} for name in ("A", "B")]
+        turn = {"role": "assistant", "tool_calls": calls}
+        results = await agent.dispatch_tool_calls(turn, emit_transport_events=False)
+        assert [p["_tool_call_id"] for p in results[-1]["content"]] == ["A", "A", "B"]
+        assert agent.strip_contents_private(results)[-1]["content"] == [image] * 3
+
+        await agent.memory.add_turn({"role": "user", "content": "compare"}, turn, *results)
+        assert agent.memory.last_user_query() == "compare"
+        await agent.memory.add_turn({"role": "user", "content": [image]})
+        assert agent.memory.last_user_query() == ""
+        await agent.close()
+
     @pytest.mark.asyncio(loop_scope="function")
     async def test_add_and_persist(self, tmp_path):
         from src.memory.memory import Memory
