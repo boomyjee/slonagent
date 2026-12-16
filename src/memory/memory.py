@@ -1,7 +1,28 @@
-import json, logging, os, tempfile
+import base64, io, json, logging, math, os, struct, tempfile
 from datetime import datetime, timezone
 
+from PIL import Image
+
 log = logging.getLogger(__name__)
+
+
+def _image_size(header: bytes) -> tuple[int, int]:
+    # У PNG размер известен до метаданных, а Pillow читает вплоть до первого IDAT.
+    if len(header) >= 24 and header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+        return struct.unpack_from(">II", header, 16)
+    # Pillow требует WebP целиком даже для .size. У трёх вариантов WebP размер в первых 30 байтах.
+    if len(header) >= 30 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        kind = header[12:16]
+        if kind == b"VP8X":
+            return int.from_bytes(header[24:27], "little") + 1, int.from_bytes(header[27:30], "little") + 1
+        if kind == b"VP8L" and header[20] == 0x2f:
+            bits = int.from_bytes(header[21:25], "little")
+            return (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
+        if kind == b"VP8 " and header[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack_from("<HH", header, 26)
+            return w & 0x3fff, h & 0x3fff
+    with Image.open(io.BytesIO(header)) as image:
+        return image.size
 
 
 def _migrate_gemini_turns(turns: list) -> list:
@@ -167,6 +188,29 @@ class Memory:
         return int(cyrillic / 2.5 + (len(text) - cyrillic) / 4)
 
     @staticmethod
+    def count_image_tokens(image_url: dict | str | None) -> int:
+        """Общая оценка по замерам Codex: 1,2 токена за блок 32×32, включая неполные."""
+        fallback = 1500
+        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+        if not isinstance(url, str) or not url.startswith("data:"):
+            return fallback  # Внешние ссылки не скачиваем.
+        prefix = url[:256].partition(",")[0]
+        if not prefix.lower().endswith(";base64"):
+            return fallback
+
+        # Читаем только начало base64. Второй проход — для длинных метаданных перед размером.
+        start = len(prefix) + 1
+        for length in (4096, 128 * 1024):
+            try:
+                w, h = _image_size(base64.b64decode(url[start:start + length]))
+                if w > 0 and h > 0:
+                    return round(math.ceil(w / 32) * math.ceil(h / 32) * 1.2)
+            except (ValueError, OSError, SyntaxError, struct.error, Image.DecompressionBombError):
+                if start + length >= len(url):
+                    break
+        return fallback
+
+    @staticmethod
     def count_tokens(turns: list) -> int:
         total = 0
         for turn in turns:
@@ -181,8 +225,10 @@ class Memory:
                         continue
                     if block.get("type") == "text":
                         total += Memory.count_text_tokens(block["text"])
+                    elif block.get("type") == "image_url":
+                        total += Memory.count_image_tokens(block.get("image_url"))
                     else:
-                        total += 258  # image_url (~85-765 токенов в зависимости от размера)
+                        total += 258  # Прочие нетекстовые блоки
             for tc in turn.get("tool_calls", []):
                 fn = tc.get("function", {})
                 total += Memory.count_text_tokens(fn.get("name", "") + fn.get("arguments", ""))

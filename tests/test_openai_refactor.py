@@ -5,6 +5,8 @@
     .venv\\Scripts\\python -m pytest tests/test_openai_refactor.py -v
 """
 import asyncio
+import base64
+import io
 import json
 import os
 import sys
@@ -12,6 +14,7 @@ import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -210,10 +213,38 @@ class TestCountTokens:
         n = Memory.count_tokens(turns)
         assert n > 0
 
-    def test_image_block(self):
-        turns = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:..."}}]}]
-        n = Memory.count_tokens(turns)
-        assert n == 258
+    @pytest.mark.parametrize("fmt, size, expected", [
+        ("PNG", (800, 1200), 1140),
+        ("JPEG", (1400, 2492), 4118),
+        ("GIF", (33, 65), 7),
+        ("WEBP", (1024, 1536), 1843),
+    ])
+    def test_image_block(self, fmt, size, expected):
+        buf = io.BytesIO()
+        Image.new("RGB", size).save(buf, fmt)
+        url = f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode()
+        image = {"type": "image_url", "image_url": {"url": url}}
+        content = [image, {"type": "text", "text": "hello"}, image]
+        assert Memory.count_tokens([{"role": "user", "content": content}]) == 2 * expected + 1
+
+    def test_jpeg_with_long_metadata(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (800, 1200)).save(buf, "JPEG", icc_profile=b"x" * 50_000)
+        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        assert Memory.count_image_tokens(url) == 1140
+
+    @pytest.mark.parametrize("mode, lossless", [("RGB", False), ("RGB", True), ("RGBA", False)])
+    def test_webp_header_without_rest_of_file(self, mode, lossless):
+        buf = io.BytesIO()
+        Image.new(mode, (800, 1200)).save(buf, "WEBP", lossless=lossless)
+        url = "data:image/webp;base64," + base64.b64encode(buf.getvalue()[:30]).decode()
+        assert Memory.count_image_tokens(url) == 1140
+
+    @pytest.mark.parametrize("url", [None, "https://example.org/a.jpg", "data:image/png;base64,???",
+                                     "data:image/png;base64,AQID"])
+    def test_unavailable_image_size(self, url):
+        image = {"type": "image_url", "image_url": {"url": url}}
+        assert Memory.count_tokens([{"role": "user", "content": [image]}]) == 1500
 
     def test_tool_calls(self):
         turns = [{"role": "assistant", "content": None, "tool_calls": [
