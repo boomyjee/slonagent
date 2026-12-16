@@ -17,16 +17,7 @@ class OpenAIBackend(BaseBackend):
 
     async def llm(self, tool_choice: str = None, parallel_tool_calls: bool = None, temperature: float = 1.0, max_tokens: int | None = None, system_prompt: str | None = None):
         agent = self.agent
-        user_query = agent.memory.last_user_query()
-        system_parts = []
-        for skill in agent.skills:
-            skill_context = await skill.get_context_prompt(user_query)
-            if skill_context:
-                system_parts.append(skill_context)
-                await agent.transport.send_system_prompt(f"[{skill.__class__.__name__}]\n{skill_context}")
-        if system_prompt:
-            system_parts.append(system_prompt)
-        system_instruction = "\n\n".join(system_parts)
+        system_instruction = await self._build_system_prompt(agent.memory.last_user_query(), system_prompt)
         tools = []
         for skill in agent.skills:
             for decl in skill.get_tools():

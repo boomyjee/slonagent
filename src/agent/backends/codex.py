@@ -235,16 +235,7 @@ class CodexBackend(BaseBackend):
                   temperature: float = 1.0, max_tokens: int | None = None,
                   system_prompt: str | None = None):
         agent = self.agent
-        user_query = agent.memory.last_user_query()
-        system_parts = []
-        for skill in agent.skills:
-            skill_context = await skill.get_context_prompt(user_query)
-            if skill_context:
-                system_parts.append(skill_context)
-                await agent.transport.send_system_prompt(f"[{skill.__class__.__name__}]\n{skill_context}")
-        if system_prompt:
-            system_parts.append(system_prompt)
-
+        system_instruction = await self._build_system_prompt(agent.memory.last_user_query(), system_prompt)
         tools = await self._tools()
         if tools:
             tool_lines = [f"{t['name']}: {t['description'].splitlines()[0][:100]}" for t in tools]
@@ -258,7 +249,7 @@ class CodexBackend(BaseBackend):
         # Инструкции — сообщением в истории, поля instructions у запроса нет: так шлёт сам codex,
         # и с instructions кэш в пробе срабатывал через раз.
         input_items = ([{"type": "message", "role": "developer",
-                         "content": [{"type": "input_text", "text": "\n\n".join(system_parts)}]}] if system_parts else [])
+                         "content": [{"type": "input_text", "text": system_instruction}]}] if system_instruction else [])
         input_items += self.to_response_items(turns)
 
         body: dict = {

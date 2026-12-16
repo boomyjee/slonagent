@@ -248,6 +248,26 @@ class TestAgentLoop:
         mock.__aexit__ = AsyncMock(return_value=False)
         return mock
 
+    async def test_prompt_priority_keeps_tool_order(self, tmp_path):
+        from src.agent.transport_skill import TransportSkill
+        from src.memory.compressors.log import LogCompressor
+        from src.memory.providers.personality import PersonalityProvider
+
+        agent = self._make_agent(tmp_path)
+        skills = [LogCompressor("test"), Skill(), PersonalityProvider(), TransportSkill()]
+        for skill, text in zip(skills, ["log", "first", "personality", "second"]):
+            skill.get_context_prompt = AsyncMock(return_value=text)
+        agent.skills = skills.copy()
+        client = agent.backend_impl.client
+        client.chat.completions.create = AsyncMock(return_value=self._mock_stream([make_stream_chunk(text="ok")]))
+        await agent.llm(system_prompt="explicit")
+
+        request = client.chat.completions.create.await_args.kwargs
+        assert request["messages"][0] == {"role": "system", "content": "first\n\nsecond\n\npersonality\n\nlog\n\nexplicit"}
+        assert request["tools"] == [tool for skill in skills for tool in skill.get_tools()]
+        assert agent.skills == skills
+        await agent.close()
+
     @pytest.mark.asyncio(loop_scope="function")
     async def test_simple_text_response(self, tmp_path):
         agent = self._make_agent(tmp_path)
@@ -288,7 +308,7 @@ class TestAgentLoop:
         # Регистрируем тестовый инструмент
         tool_was_called = []
 
-        class TestSkill:
+        class TestSkill(Skill):
             agent = None
             _tools = []
             _tool_map = {}

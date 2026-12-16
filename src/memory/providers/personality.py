@@ -66,6 +66,9 @@ class PersonalityProvider(BaseProvider):
     def _list(self) -> list[str]:
         return sorted(f[:-3] for f in os.listdir(self.provider_dir) if f.endswith(".md"))
 
+    def get_context_prompt_priority(self) -> int:
+        return -10
+
     async def get_context_prompt(self, user_text: str = "") -> str:
 
         self._ensure_common()

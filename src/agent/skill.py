@@ -114,6 +114,10 @@ class Skill:
             return f"⚠️ /{cmd}: {e}"
         return str(result) if result is not None else ""
 
+    def get_context_prompt_priority(self) -> int:
+        """Чем выше приоритет, тем раньше блок в системном промпте. Часто меняющиеся блоки ставим в конец ради кэша."""
+        return 0
+
     async def get_context_prompt(self, user_text: str = "") -> str:
         return ""
 

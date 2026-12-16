@@ -481,14 +481,7 @@ class ClaudeBackend(BaseBackend):
                 f"Синхронизировал claude-сессию: вычистил {pruned} старых записей",
             )
 
-        parts = []
-        for skill in agent.skills:
-            ctx = await skill.get_context_prompt(user_text)
-            if ctx:
-                parts.append(ctx)
-        if system_prompt:
-            parts.append(system_prompt)
-        append_text = "\n\n".join(p for p in parts if p)
+        append_text = await self._build_system_prompt(user_text, system_prompt, notify=False)
 
         skills_fp = self._skills_fingerprint()
 

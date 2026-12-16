@@ -769,6 +769,9 @@ class LogCompressor(BaseProvider):
         if os.path.exists(src):
             shutil.copy2(src, self._log_path())
 
+    def get_context_prompt_priority(self) -> int:
+        return -20
+
     async def get_context_prompt(self, user_text = ""):
         updated = self._read_log()
         if not updated: return ""
