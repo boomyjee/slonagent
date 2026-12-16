@@ -116,6 +116,46 @@ def test_original_items_are_kept_for_diagnostics_and_rebuilt_exactly_after_reloa
     assert reloaded == turn
 
 
+@pytest.mark.parametrize("keep", ["commentary", "final_answer"])
+async def test_drop_one_message_preserves_the_other_phase_and_position(monkeypatch, keep):
+    comment = {"type": "message", "role": "assistant", "id": "m1", "phase": "commentary",
+               "content": [{"type": "output_text", "text": "Проверю. "}]}
+    reason = {"type": "reasoning", "id": "rs", "encrypted_content": "BLOB"}
+    final = {"type": "message", "role": "assistant", "id": "m2", "phase": "final_answer",
+             "content": [{"type": "output_text", "text": "Готово"}, {"type": "output_text", "text": "."}]}
+    original = [comment, reason, final]
+    agent, backend, requests = make_backend(monkeypatch, [sse(*ws_answer())])
+    turn = CodexBackend.from_response_items(json.loads(json.dumps(original)))
+    turn["content"] = "Проверю. " if keep == "commentary" else "Готово."
+    agent.memory._turns.append(turn)
+    await agent.llm()
+    sent = json.loads(requests[0].content)["input"]
+    expected = [comment, reason] if keep == "commentary" else [reason, final]
+    assert [i for i in sent if i.get("role") != "developer"] == expected
+    assert turn["_codex_items"] == original
+    assert "content" in agent.transport.send_memory_info.await_args.args[0]
+    await backend.close()
+
+
+@pytest.mark.parametrize("before, after, expected", [
+    (("Да", "Да!"), "Да!", [("final_answer", "Да!")]),
+    (("Жду", "Ответ"), "ПроверяюОтвет", [("commentary", "Проверяю"), ("final_answer", "Ответ")]),
+    (("Жду", "Ответ"), "ЖдуОтвет!", [("commentary", "Жду"), ("final_answer", "Ответ!")]),
+    (("Жду", "Ответ"), "Новый текст", [(None, "Новый текст")]),
+    (("Да", "Да"), "Да", [(None, "Да")]),
+    (("Жду", "Ответ"), "", []),
+])
+def test_edited_message_boundaries(before, after, expected):
+    original = [{"type": "message", "role": "assistant", "id": "m_" + phase, "phase": phase,
+                 "content": [{"type": "output_text", "text": text}]}
+                for phase, text in zip(("commentary", "final_answer"), before)]
+    turn = CodexBackend.from_response_items(original)
+    turn["content"] = after
+    sent = CodexBackend.to_response_items([turn])
+    assert [(m.get("phase"), m["content"][0]["text"]) for m in sent] == expected
+    assert all(m.get("id") == ("m_" + m["phase"] if "phase" in m else None) for m in sent)
+
+
 def test_edits_in_standard_fields_reach_codex():
     turn = CodexBackend.from_response_items([
         {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "old"}]},

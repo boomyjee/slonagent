@@ -202,10 +202,40 @@ class CodexBackend(BaseBackend):
         return turn
 
     @staticmethod
-    def _assistant_items(turn: dict) -> list[dict]:
-        """Содержимое берём из content и tool_calls. Из оригинала — границы блоков,
-        расположение reasoning, phase, id и прочие метаданные протокола.
+    def _split_messages(text: str, bodies: dict[int, str]) -> dict[int, str] | None:
+        """В content нет границ между commentary и final_answer. Сохраняем целые
+        сообщения с обоих краёв. Если осталось несколько изменённых, не угадываем phase.
         """
+        if not bodies:
+            return None
+        if len(bodies) > 1 and text:
+            # Могло остаться одно сообщение, в том числе из середины ответа.
+            matches = [i for i, body in bodies.items() if body == text]
+            if matches:
+                return {matches[0]: text} if len(matches) == 1 else None
+
+        positions = list(bodies)
+        left, right = 0, len(positions) - 1
+        parts = {}
+        while left < right and text:
+            first, last = positions[left], positions[right]
+            if text.startswith(bodies[first]):
+                size = len(bodies[first])
+                parts[first], text = text[:size], text[size:]
+                left += 1
+            elif text.endswith(bodies[last]):
+                size = len(bodies[last])
+                text, parts[last] = text[:-size], text[-size:]
+                right -= 1
+            else:
+                return None
+        if text:
+            parts[positions[left]] = text
+        return parts
+
+    @staticmethod
+    def _assistant_items(turn: dict) -> list[dict]:
+        """Содержимое берём из content и tool_calls, метаданные — из оригинала."""
         text = turn.get("content") or ""
         if isinstance(text, list):
             text = "".join(b["text"] for b in text if b.get("type") == "text")
@@ -217,13 +247,18 @@ class CodexBackend(BaseBackend):
             calls.append({**by_id.get(call["id"], {}), "type": "function_call", "call_id": call["id"],
                           "name": fn["name"], "arguments": fn.get("arguments", "{}")})
 
-        # При правке длины текста последний непустой блок получает весь остаток.
-        remaining = sum(1 for i in original if i["type"] == "message"
-                        for b in i["content"] if b["type"] == "output_text" and b["text"])
+        bodies = {}
+        for i, item in enumerate(original):
+            if item["type"] == "message":
+                body = "".join(b["text"] for b in item["content"] if b["type"] == "output_text")
+                if body:  # Исходно пустые блоки нужно воспроизвести без изменений.
+                    bodies[i] = body
+        parts = CodexBackend._split_messages(text, bodies)
+
         items = []
         active_ids = {call["call_id"] for call in calls}
         pending = iter(calls)
-        for item in original:
+        for i, item in enumerate(original):
             if item["type"] == "function_call":
                 # Позиции удалённых вызовов пропускаем. Новые идут вместе со следующим
                 # сохранившимся вызовом. Порядок задаёт tool_calls, а id берём по call_id.
@@ -232,24 +267,21 @@ class CodexBackend(BaseBackend):
                         items.append(call)
                         if call["call_id"] in by_id:
                             break
-            elif item["type"] == "message":
-                blocks = []
-                for block in item["content"]:
-                    if block["type"] != "output_text" or not block["text"]:
-                        blocks.append(block)  # Сервер сам иногда присылает пустой блок.
-                        continue
-                    remaining -= 1
-                    if text:
-                        end = len(block["text"]) if remaining else len(text)
-                        blocks.append({**block, "text": text[:end]})
-                        text = text[end:]
-                if blocks or not item["content"]:
-                    items.append({**item, "role": "assistant", "content": blocks})
+            elif i in bodies:
+                if parts is None or i not in parts:
+                    continue
+                part = parts[i]
+                # Только при точном совпадении сохраняем границы и аннотации всех блоков.
+                if part == bodies[i]:
+                    blocks = item["content"]
+                else:
+                    blocks = [{"type": "output_text", "text": part}]
+                items.append({**item, "role": "assistant", "content": blocks})
             else:
                 items.append(item)
 
-        # Ходы других бэкендов и добавленные при правке истории текст и вызовы.
-        if text:
+        # Нет исходной разметки или правка неоднозначна: не приписываем тексту чужие id и phase.
+        if text and parts is None:
             items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
         items.extend(pending)
         return items
