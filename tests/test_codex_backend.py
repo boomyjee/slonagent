@@ -48,10 +48,11 @@ def completed(usage=None):
     return {"type": "response.completed", "response": {"usage": usage or {}}}
 
 
-def make_backend(monkeypatch, replies, skills=None, expires_in=10 * 24 * 3600):
+def make_backend(monkeypatch, replies, skills=None, expires_in=10 * 24 * 3600, websocket=False):
     """Backend, которому сервер по очереди отдаёт replies (bytes SSE или (status, text)); requests — что ушло."""
     monkeypatch.setattr(codex, "read_token", lambda: ("ACCESS", "ACCOUNT", time.time() + expires_in))
     agent = Agent(id="test", model_name="gpt-test", backend="codex", agent_dir=tempfile.mkdtemp(),
+                  backend_params={"websocket": websocket},
                   memory_compressor=PassthroughCompressor(), skills=skills or [])
     agent.transport = MagicMock()
     for name in ("send_message", "send_thinking", "send_system_prompt", "send_memory_info"):
@@ -359,3 +360,137 @@ def test_missing_login_names_the_fix(monkeypatch, tmp_path):
     monkeypatch.setattr(codex, "_AUTH_FILE", str(tmp_path / "auth.json"))
     with pytest.raises(RuntimeError, match="codex login"):
         codex.read_token()
+
+
+# ─── WebSocket: один сокет на тред, продолжаем только точный префикс ────────────
+
+def socket_mock(monkeypatch, *events):
+    ws = MagicMock(close_code=None)
+    ws.request.headers = {"Authorization": "Bearer ACCESS"}
+    ws.send, ws.close = AsyncMock(), AsyncMock()
+    ws.recv = AsyncMock(side_effect=[json.dumps(e) if isinstance(e, dict) else e for e in events])
+    monkeypatch.setattr(codex, "_CodexConnect", AsyncMock(return_value=ws))
+    return ws
+
+
+def ws_answer(rid="r1"):
+    return [
+        {"type": "response.output_text.delta", "delta": "ok"},
+        {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "ok"}]}},
+        {"type": "response.completed", "response": {"id": rid, "usage": usage(500, 300)}},
+    ]
+
+
+async def test_ws_image_once_then_tool_result_then_next_message(monkeypatch):
+    agent, backend, http = make_backend(monkeypatch, [], skills=[TableSkill()], websocket=True)
+    call = {"type": "function_call", "id": "fc_1", "call_id": "c", "name": "table_rows", "arguments": "{}"}
+    ws = socket_mock(monkeypatch,
+        {"type": "response.output_item.done", "item": {"type": "reasoning", "encrypted_content": "BLOB"}},
+        {"type": "response.output_item.done", "item": call},
+        {"type": "response.completed", "response": {"id": "r0"}}, *ws_answer(), *ws_answer("r2"))
+    history = agent.memory._turns
+    history.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]})
+    history.append(await agent.llm())
+    history.append({"role": "tool", "tool_call_id": "c", "content": "result"})
+    history.append(await agent.llm())
+    history.append({"role": "user", "content": "next"})
+    assert (await agent.llm())["content"] == "ok"
+    codex._CodexConnect.assert_awaited_once()
+    url, = codex._CodexConnect.await_args.args
+    assert url == "wss://chatgpt.com/backend-api/codex/responses"
+    kwargs = codex._CodexConnect.await_args.kwargs
+    assert kwargs["proxy"] == codex._proxy()
+    assert kwargs["additional_headers"]["session-id"] == backend._session_id
+    first, tool_result, followup = [json.loads(c.args[0]) for c in ws.send.await_args_list]
+    assert all(c.kwargs["text"] for c in ws.send.await_args_list)
+    assert first["type"] == "response.create" and first["store"] is False
+    assert "previous_response_id" not in first and "data:image" in json.dumps(first)
+    assert tool_result["previous_response_id"] == "r0" and tool_result["tools"] == first["tools"]
+    assert tool_result["input"] == [{"type": "function_call_output", "call_id": "c", "output": "result"}]
+    assert followup["previous_response_id"] == "r1" and len(followup["input"]) == 1
+    assert "next" in json.dumps(followup["input"]) and "data:image" not in json.dumps(followup)
+    assert not http and backend._cached_tokens_before == 300
+    await backend.close()
+    ws.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["prompt", "history", "tools", "answer", "model", "token", "disconnect"])
+async def test_ws_restarts_from_full_history(monkeypatch, change):
+    agent, backend, http = make_backend(monkeypatch, [], websocket=True)
+    ws = socket_mock(monkeypatch, *ws_answer(), *ws_answer("r2"))
+    history = agent.memory._turns
+    history.append({"role": "user", "content": "first"})
+    history.append(await agent.llm(system_prompt="old"))
+    history.append({"role": "user", "content": "next"})
+    if change == "history": del history[0]
+    if change == "answer": history[1]["_codex_items"][0]["content"][0]["text"] = "edited"
+    if change == "model": agent.model_name = "other"
+    if change == "tools": agent.skills.append(TableSkill())
+    if change == "token": monkeypatch.setattr(codex, "read_token", lambda: ("NEW", "ACCOUNT", time.time() + 200000))
+    if change == "disconnect": ws.close_code = 1000
+    await agent.llm(system_prompt="new" if change == "prompt" else "old")
+    second = json.loads(ws.send.await_args.args[0])
+    assert "previous_response_id" not in second and second["input"][0]["role"] == "developer"
+    assert second["input"][1:] == CodexBackend.to_response_items(history)
+    assert not http and codex._CodexConnect.await_count == (2 if change in ("disconnect", "token") else 1)
+    await backend.close()
+
+
+@pytest.mark.parametrize("failure", [OSError(), {"type": "error", "error": {"code": "previous_response_not_found"}},
+                                   {"type": "response.failed", "response": {"error": {"code": "previous_response_not_found"}}}])
+async def test_ws_failure_replays_full_input_once_over_http(monkeypatch, failure):
+    agent, backend, http = make_backend(monkeypatch, [sse(*ws_answer())], websocket=True)
+    ws = socket_mock(monkeypatch, *ws_answer(), {"type": "response.output_text.delta", "delta": "partial"}, failure)
+    history = agent.memory._turns
+    history.append({"role": "user", "content": "first"})
+    history.append(await agent.llm())
+    history.append({"role": "user", "content": "next"})
+    assert (await agent.llm())["content"] == "ok"
+    assert json.loads(ws.send.await_args.args[0])["previous_response_id"] == "r1"
+    assert len(http) == 1
+    full = json.loads(http[0].content)
+    developer = json.loads(ws.send.await_args_list[0].args[0])["input"][0]
+    assert developer["role"] == "developer" and "previous_response_id" not in full
+    assert full["input"] == [developer, *CodexBackend.to_response_items(history)]
+    assert backend._previous is None and backend._ws is None
+    ws.close.assert_awaited_once()
+    await backend.close()
+
+
+async def test_ws_cancel_drops_unread_events_without_replaying(monkeypatch):
+    agent, backend, http = make_backend(monkeypatch, [], websocket=True)
+    ws = socket_mock(monkeypatch, *ws_answer(), asyncio.CancelledError())
+    agent.memory._turns.append({"role": "user", "content": "first"})
+    agent.memory._turns.append(await agent.llm())
+    agent.memory._turns.append({"role": "user", "content": "stop"})
+    with pytest.raises(asyncio.CancelledError):
+        await agent.llm()
+    ws.close.assert_awaited_once()
+    assert not http and backend._previous is None and backend._ws is None
+    await backend.close()
+
+
+async def test_http_eof_never_dispatches_partial_tool_call(monkeypatch):
+    monkeypatch.setattr(codex.asyncio, "sleep", AsyncMock())
+    call = {"type": "function_call", "call_id": "c", "name": "table_rows", "arguments": "{}"}
+    agent, backend, http = make_backend(monkeypatch, [sse({"type": "response.output_item.done", "item": call}),
+                                                     sse(*ws_answer())])
+    agent.memory._turns.append({"role": "user", "content": "test"})
+    turn = await agent.llm()
+    assert len(http) == 2 and turn["content"] == "ok" and "tool_calls" not in turn
+
+
+async def test_ws_handshake_failure_falls_back_to_http(monkeypatch):
+    agent, backend, http = make_backend(monkeypatch, [sse(*ws_answer())], websocket=True)
+    monkeypatch.setattr(codex, "_CodexConnect", AsyncMock(side_effect=OSError()))
+    agent.memory._turns.append({"role": "user", "content": "test"})
+    assert (await agent.llm())["content"] == "ok"
+    assert len(http) == 1 and backend._ws is None
+    await backend.close()
+
+
+async def test_ws_rejects_redirect_without_forwarding_auth():
+    redirect = MagicMock(status_code=307, headers={"Location": "wss://example.org/"})
+    exc = codex.InvalidStatus(redirect)
+    assert codex._CodexConnect("wss://chatgpt.com/").process_redirect(exc) is exc

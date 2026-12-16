@@ -1,8 +1,8 @@
 """CodexBackend — модели OpenAI по подписке ChatGPT, напрямую через Responses API.
 
 Ходим на тот же адрес и с тем же входом, что codex CLI: токен берём из его ~/.codex/auth.json,
-обновляет токен сам codex. Состояния на сервере нет (store=false) — в каждом запросе уходит вся
-история из памяти слона, а цикл «модель → тул → модель» ведёт Agent, как с OpenAIBackend.
+обновляет токен сам codex. Историю ведёт слон. На том же WebSocket сервер помнит последний ответ
+даже при store=false: пока история только растёт, отправляем лишь новые записи. Без WS — HTTP/SSE.
 
 Раньше бэкенд работал через `codex app-server` и его треды. Модели вызывают там тулы изнутри
 скрипта (exec), а протокол сообщает клиенту только попутные исполнения тулов — память слона
@@ -10,6 +10,7 @@
 """
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
@@ -17,6 +18,8 @@ import time
 import uuid
 
 import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus, WebSocketException
 
 from src.agent.agent import BadFinishReason
 from src.agent.backends.base import BaseBackend
@@ -103,24 +106,24 @@ async def refresh_token():
             await proc.wait()
 
 
-async def stream_response(client: httpx.AsyncClient, body: dict, session_id: str):
-    """Один запрос к модели; отдаёт события ответа по мере прихода.
-
-    session_id — заголовки session-id/thread-id и prompt_cache_key: к ним сервер привязывает кэш
-    (проба 14.12.2026: с ними из кэша 98–99% со второго запроса, без них — 0).
-    """
+async def _headers(session_id: str) -> dict:
     access, account_id, expires_at = read_token()
     if expires_at - time.time() < _REFRESH_BEFORE_EXPIRY:
         await refresh_token()
         access, account_id, expires_at = read_token()
+    return {
+        "Authorization": f"Bearer {access}", "ChatGPT-Account-ID": account_id,
+        "originator": "slon", "User-Agent": "slon/0.1",
+        "session-id": session_id, "thread-id": session_id,
+    }
+
+
+async def stream_response(client: httpx.AsyncClient, body: dict, session_id: str):
+    """HTTP/SSE: одноразовые запросы, генерация изображений и запасной путь без WebSocket."""
     request = {
         "url": _RESPONSES_URL,
         "json": {**body, "store": False, "stream": True, "prompt_cache_key": session_id},
-        "headers": {
-            "Authorization": f"Bearer {access}", "ChatGPT-Account-ID": account_id,
-            "originator": "slon", "User-Agent": "slon/0.1",
-            "session-id": session_id, "thread-id": session_id, "Accept": "text/event-stream",
-        },
+        "headers": {**await _headers(session_id), "Accept": "text/event-stream"},
     }
     async with client.stream("POST", **request) as response:
         if response.status_code != 200:
@@ -131,24 +134,55 @@ async def stream_response(client: httpx.AsyncClient, body: dict, session_id: str
                 yield json.loads(line[5:])
 
 
+def _proxy():
+    return os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+
+
 def http_client() -> httpx.AsyncClient:
     """Клиент с тем же прокси, что у остальных бэкендов (см. Agent.OpenAI)."""
-    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-    return httpx.AsyncClient(proxy=proxy, timeout=httpx.Timeout(600.0, connect=30.0))
+    return httpx.AsyncClient(proxy=_proxy(), timeout=httpx.Timeout(600.0, connect=30.0))
+
+
+class _CodexConnect(connect):
+    def process_redirect(self, exc):
+        return exc  # Не пересылать заголовок Authorization по редиректу.
+
+
+async def _ws_events(ws):
+    while True:
+        event = json.loads(await asyncio.wait_for(ws.recv(), timeout=600))
+        if event["type"] in ("error", "response.failed"):
+            error = event.get("error") or (event.get("response") or {}).get("error") or event
+            if event.get("status") == 401:
+                raise RuntimeError("codex: HTTP 401")
+            if error.get("code") in ("previous_response_not_found", "websocket_connection_limit_reached"):
+                raise WebSocketException(error["code"])
+        yield event
+        if event["type"] == "response.completed":
+            return
 
 
 class CodexBackend(BaseBackend):
-    def __init__(self, agent, reasoning_effort: str | None = None):
+    def __init__(self, agent, reasoning_effort: str | None = None, websocket: bool = True):
         super().__init__(agent)
         self._reasoning_effort = reasoning_effort or _REASONING_EFFORT_DEFAULT
         self._client = http_client()
+        self._use_ws = websocket and bool(agent.id)
+        self._ws = None
+        self._previous = None
         # Постоянный для пары агент+тред — кэш переживает рестарт слона. У безымянного агента
         # (одноразовые запросы вроде сжатия памяти) — свой на каждый экземпляр.
         self._session_id = str(
             uuid.uuid5(uuid.NAMESPACE_URL, f"slon:{agent.id}:{agent.thread_id}") if agent.id else uuid.uuid4()
         )
 
+    async def _close_ws(self):
+        ws, self._ws, self._previous = self._ws, None, None
+        if ws is not None:
+            await ws.close()
+
     async def close(self):
+        await self._close_ws()
         await self._client.aclose()
 
     @staticmethod
@@ -257,12 +291,64 @@ class CodexBackend(BaseBackend):
                 log.warning("[codex] ошибка, повтор %d/%d через %.1f с: %s", attempt + 1, max_retries, wait, e)
                 await asyncio.sleep(wait)
 
+    async def _request_ws(self, body, text_id, thinking_id):
+        headers = await _headers(self._session_id)
+        if self._ws is not None and (self._ws.close_code is not None or
+                                     self._ws.request.headers["Authorization"] != headers["Authorization"]):
+            await self._close_ws()
+        if self._ws is None:
+            self._ws = await _CodexConnect(
+                _RESPONSES_URL.replace("https:", "wss:"), proxy=_proxy(),
+                additional_headers={**headers, "OpenAI-Beta": "responses_websockets=2026-02-06"},
+                open_timeout=30, close_timeout=2, max_size=32 * 1024 * 1024, compression=None,
+            )
+
+        # Снимок до отправки: словари могут измениться, пока ждём ответа.
+        # deepcopy не копирует сами строки (в частности, большие data URL).
+        options = copy.deepcopy(body)
+        inputs = options.pop("input")
+        request = dict(options, type="response.create", store=False, stream=True,
+                       prompt_cache_key=self._session_id, input=inputs)
+        # Сравниваем и инструкции, и историю вместе с сырым ответом модели. При обрезке
+        # памяти, смене инструментов и т.п. начинаем новую цепочку на том же соединении.
+        if self._previous:
+            response_id, prev_options, prefix = self._previous
+            if options == prev_options and len(inputs) > len(prefix) and inputs[:len(prefix)] == prefix:
+                request.update(previous_response_id=response_id, input=inputs[len(prefix):])
+
+        data = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+        log.info("[codex] WS %s: %d/%d записей, %d байт", "delta" if "previous_response_id" in request else "full",
+                 len(request["input"]), len(inputs), len(data))
+        await asyncio.wait_for(self._ws.send(data, text=True), timeout=600)
+        turn, response_id = await self._consume(_ws_events(self._ws), text_id, thinking_id)
+        inputs.extend(copy.deepcopy(turn["_codex_items"]))
+        self._previous = (response_id, options, inputs) if response_id else None
+        return turn
+
     async def _request(self, body: dict) -> dict:
+        text_id, thinking_id = _next_stream_id(), _next_stream_id()
+        if self._use_ws:
+            try:
+                return await self._request_ws(body, text_id, thinking_id)
+            except (WebSocketException, OSError, json.JSONDecodeError) as exc:
+                await self._close_ws()
+                if isinstance(exc, InvalidStatus) and exc.response.status_code == 401:
+                    raise RuntimeError("codex: HTTP 401") from None
+                log.warning("[codex] WS %s, повтор через HTTP с полной историей", type(exc).__name__)
+            except BaseException:
+                # /stop: не оставлять на сокете события недочитанного ответа.
+                await self._close_ws()
+                raise
+        events = stream_response(self._client, body, self._session_id)
+        turn, _ = await self._consume(events, text_id, thinking_id)
+        return turn
+
+    async def _consume(self, events, text_id, thinking_id):
         transport = self.agent.transport
         items: list[dict] = []
         text, thinking = "", ""
-        text_id, thinking_id = _next_stream_id(), _next_stream_id()
-        async for event in stream_response(self._client, body, self._session_id):
+        completed = False
+        async for event in events:
             kind = event.get("type")
             if kind == "response.output_text.delta":
                 text += event["delta"]
@@ -275,6 +361,8 @@ class CodexBackend(BaseBackend):
             elif kind == "response.output_item.done":
                 items.append(event["item"])
             elif kind == "response.completed":
+                completed = True
+                response_id = event["response"].get("id")
                 usage = event["response"].get("usage") or {}
                 input_tokens = usage.get("input_tokens") or 0
                 cached_tokens = (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0
@@ -286,6 +374,8 @@ class CodexBackend(BaseBackend):
                 detail = (event.get("response") or {}).get("error") or event
                 raise RuntimeError(f"codex: {kind}: {json.dumps(detail, ensure_ascii=False)[:500]}")
 
+        if not completed:
+            raise RuntimeError("codex: поток оборвался до response.completed")
         if thinking:
             await transport.send_thinking(thinking, thinking_id, final=True)
         if text:
@@ -304,4 +394,4 @@ class CodexBackend(BaseBackend):
         if not text.strip() and not calls:
             log.warning("[codex] модель %s не вернула ни текста, ни вызовов", self.agent.model_name)
             await transport.send_message("(модель не вернула ответ, только мысли)")
-        return turn
+        return turn, response_id
