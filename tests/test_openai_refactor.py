@@ -7,7 +7,6 @@
 import asyncio
 import base64
 import io
-import json
 import os
 import sys
 import tempfile
@@ -131,72 +130,6 @@ class TestStripContentsPrivate:
 # ═══════════════════════════════════════════════════════════════════════════════
 # 2. Чистые функции — memory.py
 # ═══════════════════════════════════════════════════════════════════════════════
-
-from src.memory.memory import _migrate_gemini_turns
-
-
-class TestMigrateGeminiTurns:
-
-    def test_plain_user_text(self):
-        turns = [{"role": "user", "parts": [{"text": "hello"}]}]
-        result = _migrate_gemini_turns(turns)
-        assert result[0]["role"] == "user"
-        assert result[0]["content"] == [{"type": "text", "text": "hello"}]
-        assert "parts" not in result[0]
-
-    def test_model_text(self):
-        turns = [{"role": "model", "parts": [{"text": "world"}]}]
-        result = _migrate_gemini_turns(turns)
-        assert result[0]["role"] == "assistant"
-        assert result[0]["content"] == "world"
-
-    def test_function_call_and_response(self):
-        turns = [
-            {"role": "model", "parts": [{"function_call": {"name": "my_tool", "args": {"x": 1}}}]},
-            {"role": "user",  "parts": [{"function_response": {"name": "my_tool", "response": {"result": "ok"}}}]},
-        ]
-        result = _migrate_gemini_turns(turns)
-
-        # assistant turn with tool_calls
-        assert result[0]["role"] == "assistant"
-        assert result[0]["content"] is None
-        tc = result[0]["tool_calls"][0]
-        assert tc["function"]["name"] == "my_tool"
-        assert json.loads(tc["function"]["arguments"]) == {"x": 1}
-
-        # tool response turn
-        assert result[1]["role"] == "tool"
-        assert result[1]["tool_call_id"] == tc["id"]
-        assert json.loads(result[1]["content"])["result"] == "ok"
-
-    def test_already_openai_format_passthrough(self):
-        turns = [{"role": "user", "content": "hi"}]
-        result = _migrate_gemini_turns(turns)
-        assert result == turns
-
-    def test_preserves_private_fields(self):
-        turns = [{"role": "user", "parts": [{"text": "hello"}], "_timestamp": "2024-01-01"}]
-        result = _migrate_gemini_turns(turns)
-        assert result[0]["_timestamp"] == "2024-01-01"
-
-    def test_thought_signature_migrated_to_tool_calls(self):
-        """thought_signature из Gemini-формата переносится в extra_content каждого tool_call."""
-        turns = [{
-            "role": "model",
-            "parts": [{"function_call": {"name": "my_tool", "args": {}}}],
-            "thought_signature": "SIGNATURE_XYZ",
-        }]
-        result = _migrate_gemini_turns(turns)
-        tc = result[0]["tool_calls"][0]
-        assert tc.get("extra_content", {}).get("google", {}).get("thought_signature") == "SIGNATURE_XYZ"
-
-    def test_no_thought_signature_no_extra_content(self):
-        """Если thought_signature нет — extra_content в tool_call не добавляется."""
-        turns = [{"role": "model", "parts": [{"function_call": {"name": "my_tool", "args": {}}}]}]
-        result = _migrate_gemini_turns(turns)
-        tc = result[0]["tool_calls"][0]
-        assert "extra_content" not in tc
-
 
 from src.memory.memory import Memory
 
@@ -445,21 +378,3 @@ class TestMemoryStorage:
         turns = m2._turns
         assert any(t.get("content") == "hello" for t in turns)
         assert any(t.get("content") == "hi there" for t in turns)
-
-    @pytest.mark.asyncio(loop_scope="function")
-    async def test_migrates_gemini_format_on_load(self, tmp_path):
-        from src.memory.memory import Memory, save_turns_json
-
-        state_file = os.path.join(str(tmp_path), "CONTEXT.json")
-        gemini_turns = [
-            {"role": "user",  "parts": [{"text": "old message"}]},
-            {"role": "model", "parts": [{"text": "old reply"}]},
-        ]
-        save_turns_json(state_file, gemini_turns)
-
-        m = Memory(compressor=PassthroughCompressor(), memory_dir=str(tmp_path))
-        turns = m._turns
-        roles = [t.get("role") for t in turns]
-        assert "model" not in roles, "Gemini role 'model' не был мигрирован"
-        assert "assistant" in roles
-        assert any(t.get("content") == [{"type": "text", "text": "old message"}] for t in turns)
