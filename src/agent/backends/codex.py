@@ -170,6 +170,7 @@ class CodexBackend(BaseBackend):
         self._use_ws = websocket and bool(agent.id)
         self._ws = None
         self._previous = None
+        self._replay_diffs = set()
         # Постоянный для пары агент+тред — кэш переживает рестарт слона. У безымянного агента
         # (одноразовые запросы вроде сжатия памяти) — свой на каждый экземпляр.
         self._session_id = str(
@@ -186,36 +187,135 @@ class CodexBackend(BaseBackend):
         await self._client.aclose()
 
     @staticmethod
-    def to_response_items(turns: list) -> list[dict]:
-        """Память слона → input Responses API.
+    def from_response_items(items: list[dict]) -> dict:
+        """Сохраняем неизменный ответ для диагностики и метаданных Responses API."""
+        turn = {"role": "assistant", "_codex_items": items}
+        text = "".join(block["text"] for item in items if item["type"] == "message"
+                       for block in item["content"] if block["type"] == "output_text")
+        if text:
+            turn["content"] = text
+        calls = [{"type": "function", "id": item["call_id"],
+                  "function": {"name": item["name"], "arguments": item.get("arguments", "{}")}}
+                 for item in items if item["type"] == "function_call"]
+        if calls:
+            turn["tool_calls"] = calls
+        return turn
 
-        Ответы этого бэкенда лежат в памяти вместе с исходными записями модели (_codex_items:
-        размышления, вызовы функций, текст) — их возвращаем как есть. Остальное (ходы пользователя,
-        ответы тулов, история от других бэкендов) переводим из OpenAI-формата.
+    @staticmethod
+    def _assistant_items(turn: dict) -> list[dict]:
+        """Содержимое берём из content и tool_calls. Из оригинала — границы блоков,
+        расположение reasoning, phase, id и прочие метаданные протокола.
         """
-        items: list[dict] = []
+        text = turn.get("content") or ""
+        if isinstance(text, list):
+            text = "".join(b["text"] for b in text if b.get("type") == "text")
+        original = turn.get("_codex_items") or []
+        by_id = {i["call_id"]: i for i in original if i["type"] == "function_call"}
+        calls = []
+        for call in turn.get("tool_calls") or []:
+            fn = call["function"]
+            calls.append({**by_id.get(call["id"], {}), "type": "function_call", "call_id": call["id"],
+                          "name": fn["name"], "arguments": fn.get("arguments", "{}")})
+
+        # При правке длины текста последний непустой блок получает весь остаток.
+        remaining = sum(1 for i in original if i["type"] == "message"
+                        for b in i["content"] if b["type"] == "output_text" and b["text"])
+        items = []
+        active_ids = {call["call_id"] for call in calls}
+        pending = iter(calls)
+        for item in original:
+            if item["type"] == "function_call":
+                # Позиции удалённых вызовов пропускаем. Новые идут вместе со следующим
+                # сохранившимся вызовом. Порядок задаёт tool_calls, а id берём по call_id.
+                if item["call_id"] in active_ids:
+                    for call in pending:
+                        items.append(call)
+                        if call["call_id"] in by_id:
+                            break
+            elif item["type"] == "message":
+                blocks = []
+                for block in item["content"]:
+                    if block["type"] != "output_text" or not block["text"]:
+                        blocks.append(block)  # Сервер сам иногда присылает пустой блок.
+                        continue
+                    remaining -= 1
+                    if text:
+                        end = len(block["text"]) if remaining else len(text)
+                        blocks.append({**block, "text": text[:end]})
+                        text = text[end:]
+                if blocks or not item["content"]:
+                    items.append({**item, "role": "assistant", "content": blocks})
+            else:
+                items.append(item)
+
+        # Ходы других бэкендов и добавленные при правке истории текст и вызовы.
+        if text:
+            items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+        items.extend(pending)
+        return items
+
+    @staticmethod
+    def _attach_tool_images(turns: list) -> list:
+        """Перед очисткой приватных полей возвращаем вложения к их tool-ответам.
+        Старые картинки без привязки и пользовательские сообщения оставляем как есть.
+        """
+        result = []
+        tools = {}
         for turn in turns:
-            role = turn.get("role")
-            if turn.get("_codex_items"):
-                items.extend(turn["_codex_items"])
-            elif role == "tool":
-                items.append({"type": "function_call_output", "call_id": turn["tool_call_id"],
-                              "output": turn.get("content") or ""})
-            elif role in ("user", "assistant"):
-                text_type = "input_text" if role == "user" else "output_text"
-                content = turn.get("content")
-                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
-                parts = []
-                for block in blocks:
-                    if block.get("type") == "text" and block.get("text"):
-                        parts.append({"type": text_type, "text": block["text"]})
-                    elif block.get("type") == "image_url":
-                        parts.append({"type": "input_image", "image_url": block["image_url"]["url"]})
+            if turn["role"] == "assistant":
+                tools.clear()
+            elif turn["role"] == "tool":
+                turn = turn.copy()
+                if isinstance(turn.get("content"), list):
+                    turn["content"] = turn["content"].copy()
+                tools[turn["tool_call_id"]] = turn
+            elif turn["role"] == "user" and tools and isinstance(turn.get("content"), list):
+                user_blocks = []
+                for block in turn["content"]:
+                    tool = tools.get(block.get("_tool_call_id"))
+                    if tool is None:
+                        user_blocks.append(block)
+                        continue
+                    if isinstance(tool["content"], str):
+                        tool["content"] = [{"type": "text", "text": tool["content"]}]
+                    tool["content"].append(block)
+                if not user_blocks:
+                    continue
+                turn = {**turn, "content": user_blocks}
+            result.append(turn)
+        return result
+
+    @staticmethod
+    def _input_parts(blocks: list) -> list[dict]:
+        parts = []
+        for block in blocks:
+            if block["type"] == "text" and block.get("text"):
+                parts.append({"type": "input_text", "text": block["text"]})
+            elif block["type"] == "image_url":
+                parts.append({"type": "input_image", "image_url": block["image_url"]["url"]})
+        return parts
+
+    @classmethod
+    def to_response_items(cls, turns: list, *, differences=None) -> list[dict]:
+        items = []
+        for index, turn in enumerate(turns):
+            content = turn.get("content") or ""
+            if turn["role"] == "assistant":
+                rebuilt = cls._assistant_items(turn)
+                original = turn.get("_codex_items")
+                if differences is not None and original is not None and rebuilt != original:
+                    saved = cls.from_response_items(original)
+                    changed = [k for k in ("content", "tool_calls") if saved.get(k) != turn.get(k)]
+                    differences[index] = ", ".join(changed) or "ошибка сборки при неизменных полях"
+                items.extend(rebuilt)
+            elif turn["role"] == "tool":
+                output = cls._input_parts(content) if isinstance(content, list) else content
+                items.append({"type": "function_call_output", "call_id": turn["tool_call_id"], "output": output})
+            elif turn["role"] == "user":
+                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                parts = cls._input_parts(blocks)
                 if parts:
-                    items.append({"type": "message", "role": role, "content": parts})
-                for call in turn.get("tool_calls") or ():
-                    items.append({"type": "function_call", "call_id": call["id"], "name": call["function"]["name"],
-                                  "arguments": call["function"].get("arguments") or "{}"})
+                    items.append({"type": "message", "role": "user", "content": parts})
         return items
 
     async def _tools(self) -> list[dict]:
@@ -241,16 +341,28 @@ class CodexBackend(BaseBackend):
             tool_lines = [f"{t['name']}: {t['description'].splitlines()[0][:100]}" for t in tools]
             await agent.transport.send_system_prompt("[Tools]\n" + "\n".join(tool_lines))
 
-        # Записи модели (_codex_items) берём из сырой памяти: strip_contents_private убрал бы их
-        # вместе с остальными служебными полями. Метку времени ходам пользователя ставит он же.
-        raw_turns = await agent.memory.get_contents()
-        turns = [{**stripped, "_codex_items": raw.get("_codex_items")}
-                 for raw, stripped in zip(raw_turns, agent.strip_contents_private(raw_turns))]
+        raw_turns = self._attach_tool_images(await agent.memory.get_contents())
+        turns = agent.strip_contents_private(raw_turns)
+        for raw, turn in zip(raw_turns, turns):
+            if "_codex_items" in raw:
+                turn["_codex_items"] = raw["_codex_items"]
         # Инструкции — сообщением в истории, поля instructions у запроса нет: так шлёт сам codex,
         # и с instructions кэш в пробе срабатывал через раз.
         input_items = ([{"type": "message", "role": "developer",
                          "content": [{"type": "input_text", "text": system_instruction}]}] if system_instruction else [])
-        input_items += self.to_response_items(turns)
+        differences = {}
+        input_items += self.to_response_items(turns, differences=differences)
+        # При каждом вызове заново собираем всю историю. Не повторяем одно предупреждение
+        # на каждом шаге и не выводим сами тексты, аргументы или зашифрованные данные.
+        current = {(raw_turns[i].get("_timestamp") or i, reason) for i, reason in differences.items()}
+        new = current - self._replay_diffs
+        if new:
+            details = "; ".join(f"{stamp}: {reason}" for stamp, reason in sorted(new, key=str)[:3])
+            await agent.transport.send_memory_info(
+                f"⚠️ Codex: история отличается от оригинала ({len(new)}). {details}. "
+                "Использую общие поля памяти."
+            )
+        self._replay_diffs = current
 
         body: dict = {
             "model": agent.model_name, "input": input_items,
@@ -372,17 +484,12 @@ class CodexBackend(BaseBackend):
         if text:
             await transport.send_message(text, text_id, final=True)
 
-        turn: dict = {"role": "assistant", "_codex_items": items}
-        if text.strip():
-            turn["content"] = text.strip()
-        calls = [{"id": item["call_id"], "type": "function",
-                  "function": {"name": item["name"], "arguments": item.get("arguments") or "{}"}}
-                 for item in items if item.get("type") == "function_call"]
-        if calls:
-            turn["tool_calls"] = calls
-            for call in calls:
-                log.info("[codex] function_call: %s", call["function"]["name"])
-        if not text.strip() and not calls:
+        turn = self.from_response_items(items)
+        if text and "content" not in turn:
+            turn["content"] = text
+        for call in turn.get("tool_calls", []):
+            log.info("[codex] function_call: %s", call["function"]["name"])
+        if not turn.get("content") and not turn.get("tool_calls"):
             log.warning("[codex] модель %s не вернула ни текста, ни вызовов", self.agent.model_name)
             await transport.send_message("(модель не вернула ответ, только мысли)")
         return turn, response_id

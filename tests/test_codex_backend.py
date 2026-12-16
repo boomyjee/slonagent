@@ -93,15 +93,133 @@ def test_user_tool_and_foreign_assistant_turns_are_translated():
     ]
 
 
-def test_own_answers_go_back_exactly_as_the_model_produced_them():
-    # Зашифрованные размышления и вызовы возвращаем записями модели, а не пересказом из content/tool_calls.
-    model_items = [{"type": "reasoning", "id": "rs_1", "encrypted_content": "BLOB", "summary": []},
-                   {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "rows", "arguments": "{}"}]
-    items = CodexBackend.to_response_items([
-        {"role": "assistant", "content": "текст, которого в записях нет", "_codex_items": model_items,
-         "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "rows", "arguments": "{}"}}]},
+def test_original_items_are_kept_for_diagnostics_and_rebuilt_exactly_after_reload():
+    model_items = [
+        {"type": "reasoning", "id": "rs_1", "encrypted_content": "BLOB", "summary": []},
+        {"type": "message", "role": "assistant", "id": "m1", "phase": "commentary",
+         "content": [{"type": "output_text", "text": " First. ", "annotations": []}]},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "rows", "arguments": '{"limit":3}'},
+        {"type": "reasoning", "id": "rs_2", "encrypted_content": "MORE"},
+        {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "rows", "arguments": "{}"},
+        {"type": "message", "role": "assistant", "id": "m2", "phase": "final_answer", "status": "completed",
+         "content": [{"type": "output_text", "text": "Second", "logprobs": []},
+                     {"type": "output_text", "text": "!"}]},
+    ]
+    original = json.dumps(model_items)
+    turn = CodexBackend.from_response_items(model_items)
+    assert turn["content"] == " First. Second!"
+    assert turn["_codex_items"] == model_items
+    assert "_codex" not in turn
+    assert json.dumps(model_items) == original
+    reloaded = json.loads(json.dumps(turn))
+    assert CodexBackend.to_response_items([reloaded]) == model_items
+    assert reloaded == turn
+
+
+def test_edits_in_standard_fields_reach_codex():
+    turn = CodexBackend.from_response_items([
+        {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "old"}]},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "rows", "arguments": "{}"},
     ])
-    assert items == model_items
+    turn["content"] = "edited text"
+    turn["tool_calls"][0]["function"].update(name="read", arguments='{"n":1}')
+    message, call = CodexBackend.to_response_items([turn])
+    assert message["content"][0]["text"] == "edited text" and message["phase"] == "commentary"
+    assert call == {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": '{"n":1}'}
+    del turn["tool_calls"]
+    assert CodexBackend.to_response_items([turn]) == [message]
+
+
+@pytest.mark.parametrize("order", ["B", "BA", "XAB", "AXB", "BX", "X", ""])
+def test_call_metadata_follows_identity_not_position(order):
+    a, b = [{"type": "function_call", "id": "fc_" + key, "call_id": key, "name": "read",
+             "arguments": "{}", "status": status} for key, status in [("A", "completed"), ("B", "incomplete")]]
+    reason = {"type": "reasoning", "id": "rs", "encrypted_content": "BLOB"}
+    turn = CodexBackend.from_response_items([a, reason, b])
+    calls = {call["id"]: call for call in turn["tool_calls"]}
+    calls["X"] = {**calls["A"], "id": "X"}
+    turn["tool_calls"] = [calls[k] for k in order]
+    expected = {"A": a, "B": b, "X": {"type": "function_call", "call_id": "X", "name": "read", "arguments": "{}"}}
+    out = CodexBackend.to_response_items([json.loads(json.dumps(turn))])
+    assert [item for item in out if item["type"] == "function_call"] == [expected[k] for k in order]
+    assert [item for item in out if item["type"] != "function_call"] == [reason]
+    if order == "B":
+        assert out == [reason, b]
+
+
+@pytest.mark.parametrize("texts", [[""], ["", "before", "", "after", ""]])
+def test_original_empty_output_blocks_survive_replay(texts):
+    original = [{"type": "message", "role": "assistant", "id": "m1", "phase": "final_answer",
+                 "content": [{"type": "output_text", "text": text, "annotations": []} for text in texts]}]
+    turn = CodexBackend.from_response_items(original)
+    assert turn.get("content", "") == "".join(texts)
+    assert CodexBackend.to_response_items([turn]) == original
+
+
+def test_removing_assistant_text_does_not_send_an_empty_message():
+    turn = CodexBackend.from_response_items([
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "old"}]},
+        {"type": "function_call", "id": "fc", "call_id": "A", "name": "read", "arguments": "{}"},
+    ])
+    del turn["content"]
+    assert [item["type"] for item in CodexBackend.to_response_items([turn])] == ["function_call"]
+
+
+async def test_http_edits_override_raw_answer_and_warn_once_in_chat(monkeypatch):
+    agent, backend, requests = make_backend(monkeypatch, [sse(*ws_answer())] * 4)
+    original = [
+        {"type": "message", "role": "assistant", "phase": "commentary",
+         "content": [{"type": "output_text", "text": "private-original"}]},
+        {"type": "function_call", "id": "fc_1", "call_id": "c", "name": "old", "arguments": '{"private":1}'},
+    ]
+    turn = CodexBackend.from_response_items(json.loads(json.dumps(original)))
+    turn["_timestamp"] = "2026-12-16T22:00:00+00:00"
+    agent.memory._turns += [turn, {"role": "tool", "tool_call_id": "c", "content": "ok"}]
+    await agent.llm()
+    assert json.loads(requests[0].content)["input"][-3:-1] == original
+    agent.transport.send_memory_info.assert_not_awaited()
+
+    turn["content"] = "private-new"
+    turn["tool_calls"][0]["function"].update(name="read", arguments="{}")
+    await agent.llm()
+    await agent.llm()
+    for request in requests[1:]:
+        message, call = json.loads(request.content)["input"][-3:-1]
+        assert message["content"][0]["text"] == "private-new" and message["phase"] == "commentary"
+        assert call == {**original[1], "name": "read", "arguments": "{}"}
+        assert b"private-original" not in request.content and b"_codex_items" not in request.content
+    assert turn["_codex_items"] == original
+    agent.transport.send_memory_info.assert_awaited_once()
+    notice = agent.transport.send_memory_info.await_args.args[0]
+    assert "Codex" in notice and "content" in notice and "tool_calls" in notice
+    assert turn["_timestamp"] in notice and "private" not in notice
+
+    # Если поля совпали, но конвертер собрал не то, нужна отдельная диагностика.
+    turn.update(CodexBackend.from_response_items(original))
+    monkeypatch.setattr(CodexBackend, "_assistant_items", staticmethod(lambda t: original[1:]))
+    await agent.llm()
+    assert agent.transport.send_memory_info.await_count == 2
+    assert "ошибка сборки" in agent.transport.send_memory_info.await_args.args[0]
+
+
+async def test_tool_images_stay_with_their_calls_not_the_user(monkeypatch):
+    agent, backend, requests = make_backend(monkeypatch, [sse(*ws_answer())])
+    def image(n): return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,AAA{n}"}}
+    user = {"role": "user", "content": [image(4)]}
+    agent.memory._turns += [
+        {"role": "tool", "tool_call_id": "A", "content": "{}"},
+        {"role": "tool", "tool_call_id": "B", "content": "result"},
+        {"role": "user", "_timestamp": "2026-12-16T00:00:00Z", "content": [
+            {**image(i), "_tool_call_id": name} for i, name in enumerate("AAB")]}, user]
+    before = json.dumps(agent.memory._turns)
+    await agent.llm()
+    outputs = [i for i in json.loads(requests[0].content)["input"] if i.get("role") != "developer"]
+    assert len(outputs) == 3 and json.dumps(agent.memory._turns) == before
+    for item, name, text, indexes in [(outputs[0], "A", "{}", [0, 1]), (outputs[1], "B", "result", [2])]:
+        assert item == {"type": "function_call_output", "call_id": name, "output": [
+            {"type": "input_text", "text": text},
+            *({"type": "input_image", "image_url": image(i)["image_url"]["url"]} for i in indexes)]}
+    assert outputs[2] == CodexBackend.to_response_items([user])[0]
 
 
 # ─── запрос ──────────────────────────────────────────────────────────────────
@@ -160,6 +278,7 @@ async def test_tool_call_answer_becomes_a_turn_the_agent_loop_can_dispatch(monke
     assert turn["role"] == "assistant" and "content" not in turn
     assert turn["tool_calls"] == [{"id": "call_9", "type": "function",
                                    "function": {"name": "table_rows", "arguments": '{"limit": 3}'}}]
+    assert CodexBackend.to_response_items([turn]) == [reasoning, call]
     assert turn["_codex_items"] == [reasoning, call]
     assert agent.transport.send_thinking.await_args_list[-1].args[0] == "думаю"
 
@@ -415,6 +534,28 @@ async def test_ws_image_once_then_tool_result_then_next_message(monkeypatch):
     ws.close.assert_awaited_once()
 
 
+async def test_ws_reordering_calls_resends_full_history_with_matching_ids(monkeypatch):
+    agent, backend, http = make_backend(monkeypatch, [], websocket=True)
+    calls = [{"type": "function_call", "id": "fc_" + key, "call_id": key, "name": "read", "arguments": "{}"}
+             for key in ("A", "B")]
+    ws = socket_mock(monkeypatch,
+        *({"type": "response.output_item.done", "item": call} for call in calls),
+        {"type": "response.completed", "response": {"id": "r0"}}, *ws_answer())
+    history = agent.memory._turns
+    history.append({"role": "user", "content": "read"})
+    turn = await agent.llm()
+    turn["tool_calls"].reverse()
+    history.append(turn)
+    history.extend({"role": "tool", "tool_call_id": key, "content": key} for key in ("B", "A"))
+    await agent.llm()
+    request = json.loads(ws.send.await_args.args[0])
+    assert not http and "previous_response_id" not in request
+    assert request["input"][-4:-2] == calls[::-1]
+    assert turn["_codex_items"] == calls
+    assert "tool_calls" in agent.transport.send_memory_info.await_args.args[0]
+    await backend.close()
+
+
 @pytest.mark.parametrize("change", ["prompt", "history", "tools", "answer", "model", "token", "disconnect"])
 async def test_ws_restarts_from_full_history(monkeypatch, change):
     agent, backend, http = make_backend(monkeypatch, [], websocket=True)
@@ -424,7 +565,7 @@ async def test_ws_restarts_from_full_history(monkeypatch, change):
     history.append(await agent.llm(system_prompt="old"))
     history.append({"role": "user", "content": "next"})
     if change == "history": del history[0]
-    if change == "answer": history[1]["_codex_items"][0]["content"][0]["text"] = "edited"
+    if change == "answer": history[1]["content"] = "edited"
     if change == "model": agent.model_name = "other"
     if change == "tools": agent.skills.append(TableSkill())
     if change == "token": monkeypatch.setattr(codex, "read_token", lambda: ("NEW", "ACCOUNT", time.time() + 200000))
