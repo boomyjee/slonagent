@@ -367,7 +367,7 @@ class CodexBackend(BaseBackend):
                   temperature: float = 1.0, max_tokens: int | None = None,
                   system_prompt: str | None = None):
         agent = self.agent
-        system_instruction = await self._build_system_prompt(agent.memory.last_user_query(), system_prompt)
+        system_parts = await self._build_system_prompt_parts(agent.memory.last_user_query(), system_prompt)
         tools = await self._tools()
         if tools:
             tool_lines = [f"{t['name']}: {t['description'].splitlines()[0][:100]}" for t in tools]
@@ -378,10 +378,12 @@ class CodexBackend(BaseBackend):
         for raw, turn in zip(raw_turns, turns):
             if "_codex_items" in raw:
                 turn["_codex_items"] = raw["_codex_items"]
-        # Инструкции — сообщением в истории, поля instructions у запроса нет: так шлёт сам codex,
-        # и с instructions кэш в пробе срабатывал через раз.
-        input_items = ([{"type": "message", "role": "developer",
-                         "content": [{"type": "input_text", "text": system_instruction}]}] if system_instruction else [])
+        # Отдельные developer-сообщения позволяют переиспользовать кэш
+        # неизменившегося префикса при изменении последующих инструкций.
+        input_items = [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": part}]}
+            for part in system_parts
+        ]
         differences = {}
         input_items += self.to_response_items(turns, differences=differences)
         # При каждом вызове заново собираем всю историю. Не повторяем одно предупреждение

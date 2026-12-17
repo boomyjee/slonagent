@@ -11,6 +11,10 @@ class BaseBackend:
         self._cached_tokens_before: int | None = None  # сколько взято из кэша в прошлом запросе
 
     async def _build_system_prompt(self, user_text: str, system_prompt: str | None, *, notify: bool = True) -> str:
+        parts = await self._build_system_prompt_parts(user_text, system_prompt, notify=notify)
+        return "\n\n".join(parts)
+
+    async def _build_system_prompt_parts(self, user_text: str, system_prompt: str | None, *, notify: bool = True) -> list[str]:
         parts = []
         for skill in sorted(self.agent.skills, key=lambda s: s.get_context_prompt_priority(), reverse=True):
             context = await skill.get_context_prompt(user_text)
@@ -20,7 +24,7 @@ class BaseBackend:
                     await self.agent.transport.send_system_prompt(f"[{type(skill).__name__}]\n{context}")
         if system_prompt:
             parts.append(system_prompt)
-        return "\n\n".join(parts)
+        return parts
 
     async def report_cache(self, cached_tokens: int, input_tokens: int):
         """Пишет в чат, когда кэш сбросился. cached_tokens — сколько входных токенов запроса взято

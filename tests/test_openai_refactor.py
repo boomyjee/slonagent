@@ -257,6 +257,7 @@ class TestAgentLoop:
         agent = self._make_agent(tmp_path)
         skills = [LogCompressor("test"), Skill(), PersonalityProvider(), TransportSkill()]
         for skill, text in zip(skills, ["log", "first", "personality", "second"]):
+            skill.register(agent)
             skill.get_context_prompt = AsyncMock(return_value=text)
         agent.skills = skills.copy()
         client = agent.backend_impl.client

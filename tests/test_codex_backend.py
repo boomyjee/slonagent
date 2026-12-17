@@ -264,6 +264,31 @@ async def test_tool_images_stay_with_their_calls_not_the_user(monkeypatch):
 
 # ─── запрос ──────────────────────────────────────────────────────────────────
 
+async def test_system_prompt_parts_preserve_order_text_and_notifications(monkeypatch):
+    agent, backend, requests = make_backend(monkeypatch, [sse(completed())])
+
+    def block(priority, text):
+        skill = Skill()
+        skill.get_context_prompt_priority = lambda: priority
+        skill.get_context_prompt = AsyncMock(return_value=text)
+        return skill
+
+    agent.skills = [block(-20, "LOG"), block(0, "A"), block(-10, "persona"), block(0, "B"), block(-5, "")]
+    agent.memory._turns.append({"role": "user", "content": "question"})
+    await agent.llm(system_prompt="last")
+    *messages, user = json.loads(requests[0].content)["input"]
+    assert user["role"] == "user"
+    assert messages == [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+        for text in ["A", "B", "persona", "LOG", "last"]
+    ]
+    # Строковый путь OpenAI и Claude по-прежнему даёт один и тот же текст.
+    assert await backend._build_system_prompt("question", "last", notify=False) == "A\n\nB\n\npersona\n\nLOG\n\nlast"
+    assert [call.args[0] for call in agent.transport.send_system_prompt.await_args_list] == [
+        "[Skill]\nA", "[Skill]\nB", "[Skill]\npersona", "[Skill]\nLOG"]
+    await backend.close()
+
+
 async def test_request_carries_history_tools_and_session_headers(monkeypatch):
     agent, backend, requests = make_backend(monkeypatch, [sse(completed())], skills=[TableSkill()])
     agent.memory._turns.append({"role": "user", "content": "сколько строк?"})
@@ -281,9 +306,11 @@ async def test_request_carries_history_tools_and_session_headers(monkeypatch):
     assert body["prompt_cache_key"] == backend._session_id
     assert body["store"] is False and body["stream"] is True
     assert "instructions" not in body
-    developer, user = body["input"][0], body["input"][-1]
-    assert developer["role"] == "developer"
-    assert "CONTEXT-FROM-SKILL" in developer["content"][0]["text"] and "EXPLICIT-PROMPT" in developer["content"][0]["text"]
+    developer, identity, explicit, user = body["input"]
+    assert developer["role"] == "developer" and developer["content"][0]["text"] == "CONTEXT-FROM-SKILL"
+    assert identity["role"] == "developer" and "`test`" in identity["content"][0]["text"]
+    assert explicit == {"type": "message", "role": "developer",
+                        "content": [{"type": "input_text", "text": "EXPLICIT-PROMPT"}]}
     assert user["role"] == "user" and "сколько строк?" in json.dumps(user, ensure_ascii=False)
     rows_tool = next(t for t in body["tools"] if t["name"].endswith("rows"))
     assert rows_tool["type"] == "function" and "limit" in rows_tool["parameters"]["properties"]
@@ -612,8 +639,10 @@ async def test_ws_restarts_from_full_history(monkeypatch, change):
     if change == "disconnect": ws.close_code = 1000
     await agent.llm(system_prompt="new" if change == "prompt" else "old")
     second = json.loads(ws.send.await_args.args[0])
-    assert "previous_response_id" not in second and second["input"][0]["role"] == "developer"
-    assert second["input"][1:] == CodexBackend.to_response_items(history)
+    assert "previous_response_id" not in second
+    prefix = [item for item in second["input"] if item.get("role") == "developer"]
+    assert prefix[-1]["content"][0]["text"] == ("new" if change == "prompt" else "old")
+    assert second["input"] == [*prefix, *CodexBackend.to_response_items(history)]
     assert not http and codex._CodexConnect.await_count == (2 if change in ("disconnect", "token") else 1)
     await backend.close()
 
