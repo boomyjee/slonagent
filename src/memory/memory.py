@@ -49,12 +49,12 @@ def load_turns_json(path):
         # поддержка старого формата (JSON array)
         if content.startswith("["):
             return json.loads(content)
-        return [json.loads(line) for line in content.splitlines() if line.strip()]
+        return [json.loads(line) for line in content.split("\n") if line.strip()]
     except FileNotFoundError:
         return []
     except Exception as e:
         log.warning("load_turns_json %s: %s", path, e, exc_info=True)
-        return []
+        raise
 
 
 class Memory:

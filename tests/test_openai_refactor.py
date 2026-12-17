@@ -7,6 +7,7 @@
 import asyncio
 import base64
 import io
+import json
 import os
 import sys
 import tempfile
@@ -381,6 +382,20 @@ class TestAgentLoop:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class TestMemoryStorage:
+
+    def test_jsonl_keeps_unicode_line_breaks_inside_text(self, tmp_path):
+        from src.memory.memory import load_turns_json, save_turns_json
+        path = tmp_path / "CONTEXT.json"
+        turns = [{"role": "user", "content": "a\u2028b\u2029c\u0085d"}, {"role": "assistant", "content": "ok"}]
+        save_turns_json(path, turns)
+        assert load_turns_json(path) == turns
+
+    def test_broken_history_is_not_loaded_as_empty(self, tmp_path):
+        from src.memory.memory import Memory
+        path = tmp_path / "CONTEXT.json"
+        path.write_text('{"role":"user"}\n{"role":', encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            Memory(compressor=None, memory_dir=str(tmp_path))
 
     async def test_last_user_query_skips_tool_images_but_not_user_images(self, tmp_path):
         agent = Agent(id="test", model_name="test", backend="echo", agent_dir=str(tmp_path))
