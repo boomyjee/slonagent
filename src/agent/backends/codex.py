@@ -2,7 +2,7 @@
 
 Ходим на тот же адрес и с тем же входом, что codex CLI: токен берём из его ~/.codex/auth.json,
 обновляет токен сам codex. Историю ведёт слон. На том же WebSocket сервер помнит последний ответ
-даже при store=false: пока история только растёт, отправляем лишь новые записи. Без WS — HTTP/SSE.
+даже при store=false: пока история только растёт, отправляем лишь новые записи.
 
 Раньше бэкенд работал через `codex app-server` и его треды. Модели вызывают там тулы изнутри
 скрипта (exec), а протокол сообщает клиенту только попутные исполнения тулов — память слона
@@ -17,16 +17,15 @@ import os
 import time
 import uuid
 
-import httpx
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus, WebSocketException
+from websockets.exceptions import InvalidStatus
 
 from src.agent.agent import BadFinishReason
 from src.agent.backends.base import BaseBackend
 
 log = logging.getLogger(__name__)
 
-_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+_RESPONSES_URL = "wss://chatgpt.com/backend-api/codex/responses"
 _AUTH_FILE = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "auth.json")
 # Обновляем заранее: токен живёт ~10 суток, а протухший посреди хода стоит лишнего запроса.
 _REFRESH_BEFORE_EXPIRY = 24 * 3600
@@ -118,29 +117,8 @@ async def _headers(session_id: str) -> dict:
     }
 
 
-async def stream_response(client: httpx.AsyncClient, body: dict, session_id: str):
-    """HTTP/SSE: одноразовые запросы, генерация изображений и запасной путь без WebSocket."""
-    request = {
-        "url": _RESPONSES_URL,
-        "json": {**body, "store": False, "stream": True, "prompt_cache_key": session_id},
-        "headers": {**await _headers(session_id), "Accept": "text/event-stream"},
-    }
-    async with client.stream("POST", **request) as response:
-        if response.status_code != 200:
-            detail = (await response.aread()).decode("utf-8", "replace")
-            raise RuntimeError(f"codex: HTTP {response.status_code}: {detail[:500]}")
-        async for line in response.aiter_lines():
-            if line.startswith("data:"):
-                yield json.loads(line[5:])
-
-
 def _proxy():
     return os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-
-
-def http_client() -> httpx.AsyncClient:
-    """Клиент с тем же прокси, что у остальных бэкендов (см. Agent.OpenAI)."""
-    return httpx.AsyncClient(proxy=_proxy(), timeout=httpx.Timeout(600.0, connect=30.0))
 
 
 class _CodexConnect(connect):
@@ -148,26 +126,56 @@ class _CodexConnect(connect):
         return exc  # Не пересылать заголовок Authorization по редиректу.
 
 
-async def _ws_events(ws):
+async def _connect(headers):
+    try:
+        return await _CodexConnect(
+            _RESPONSES_URL, proxy=_proxy(),
+            additional_headers={**headers, "OpenAI-Beta": "responses_websockets=2026-02-06"},
+            open_timeout=30, close_timeout=2, max_size=32 * 1024 * 1024, compression=None,
+        )
+    except InvalidStatus as exc:
+        if exc.response.status_code == 401:
+            raise RuntimeError("codex: HTTP 401") from None
+        raise
+
+
+async def _ws_events(ws, body, session_id, total):
+    request = dict(body, type="response.create", store=False, stream=True, prompt_cache_key=session_id)
+    data = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+    log.info("[codex] WS %s: %d/%d записей, %d байт", "delta" if "previous_response_id" in request else "full",
+             len(request["input"]), total, len(data))
+    await asyncio.wait_for(ws.send(data, text=True), timeout=600)
     while True:
         event = json.loads(await asyncio.wait_for(ws.recv(), timeout=600))
-        if event["type"] in ("error", "response.failed"):
+        kind = event["type"]
+        if kind in ("error", "response.failed"):
             error = event.get("error") or (event.get("response") or {}).get("error") or event
             if event.get("status") == 401:
                 raise RuntimeError("codex: HTTP 401")
-            if error.get("code") in ("previous_response_not_found", "websocket_connection_limit_reached"):
-                raise WebSocketException(error["code"])
+            code = error.get("code") or kind
+            raise RuntimeError(f"codex: {code}: {str(error.get('message') or '')[:500]}")
+        if kind == "response.incomplete":
+            raise BadFinishReason((event["response"].get("incomplete_details") or {}).get("reason"))
         yield event
-        if event["type"] == "response.completed":
+        if kind == "response.completed":
             return
 
 
+async def request_once(body: dict) -> list[dict]:
+    """Один независимый запрос без истории (генерация картинки)."""
+    session_id = str(uuid.uuid4())
+    ws = await _connect(await _headers(session_id))
+    try:
+        return [event["item"] async for event in _ws_events(ws, body, session_id, len(body["input"]))
+                if event["type"] == "response.output_item.done"]
+    finally:
+        await ws.close()
+
+
 class CodexBackend(BaseBackend):
-    def __init__(self, agent, reasoning_effort: str | None = None, websocket: bool = True):
+    def __init__(self, agent, reasoning_effort: str | None = None):
         super().__init__(agent)
         self._reasoning_effort = reasoning_effort or _REASONING_EFFORT_DEFAULT
-        self._client = http_client()
-        self._use_ws = websocket and bool(agent.id)
         self._ws = None
         self._previous = None
         self._replay_diffs = set()
@@ -177,14 +185,10 @@ class CodexBackend(BaseBackend):
             uuid.uuid5(uuid.NAMESPACE_URL, f"slon:{agent.id}:{agent.thread_id}") if agent.id else uuid.uuid4()
         )
 
-    async def _close_ws(self):
+    async def close(self):
         ws, self._ws, self._previous = self._ws, None, None
         if ws is not None:
             await ws.close()
-
-    async def close(self):
-        await self._close_ws()
-        await self._client.aclose()
 
     @staticmethod
     def from_response_items(items: list[dict]) -> dict:
@@ -413,13 +417,18 @@ class CodexBackend(BaseBackend):
             body["parallel_tool_calls"] = True if parallel_tool_calls is None else parallel_tool_calls
 
         log.info("[codex] → %s (%d записей)", agent.model_name, len(input_items))
+        text_id, thinking_id = _next_stream_id(), _next_stream_id()
         max_retries, delay = 5, 0.5
         for attempt in range(max_retries):
             try:
-                return await self._request(body)
-            except BadFinishReason:
+                return await self._request(body, text_id, thinking_id)
+            except (BadFinishReason, asyncio.CancelledError):
+                await self.close()
                 raise
             except Exception as e:
+                # На новом соединении нет previous_response_id. Повторяем полный
+                # запрос с прежним ключом кэша, потом снова шлём только хвост.
+                await self.close()
                 if attempt + 1 == max_retries:
                     raise
                 if "HTTP 401" in str(e):
@@ -428,24 +437,19 @@ class CodexBackend(BaseBackend):
                 log.warning("[codex] ошибка, повтор %d/%d через %.1f с: %s", attempt + 1, max_retries, wait, e)
                 await asyncio.sleep(wait)
 
-    async def _request_ws(self, body, text_id, thinking_id):
+    async def _request(self, body, text_id, thinking_id):
         headers = await _headers(self._session_id)
         if self._ws is not None and (self._ws.close_code is not None or
                                      self._ws.request.headers["Authorization"] != headers["Authorization"]):
-            await self._close_ws()
+            await self.close()
         if self._ws is None:
-            self._ws = await _CodexConnect(
-                _RESPONSES_URL.replace("https:", "wss:"), proxy=_proxy(),
-                additional_headers={**headers, "OpenAI-Beta": "responses_websockets=2026-02-06"},
-                open_timeout=30, close_timeout=2, max_size=32 * 1024 * 1024, compression=None,
-            )
+            self._ws = await _connect(headers)
 
         # Снимок до отправки: словари могут измениться, пока ждём ответа.
         # deepcopy не копирует сами строки (в частности, большие data URL).
         options = copy.deepcopy(body)
         inputs = options.pop("input")
-        request = dict(options, type="response.create", store=False, stream=True,
-                       prompt_cache_key=self._session_id, input=inputs)
+        request = dict(options, input=inputs)
         # Сравниваем и инструкции, и историю вместе с сырым ответом модели. При обрезке
         # памяти, смене инструментов и т.п. начинаем новую цепочку на том же соединении.
         if self._previous:
@@ -453,31 +457,10 @@ class CodexBackend(BaseBackend):
             if options == prev_options and len(inputs) > len(prefix) and inputs[:len(prefix)] == prefix:
                 request.update(previous_response_id=response_id, input=inputs[len(prefix):])
 
-        data = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
-        log.info("[codex] WS %s: %d/%d записей, %d байт", "delta" if "previous_response_id" in request else "full",
-                 len(request["input"]), len(inputs), len(data))
-        await asyncio.wait_for(self._ws.send(data, text=True), timeout=600)
-        turn, response_id = await self._consume(_ws_events(self._ws), text_id, thinking_id)
+        events = _ws_events(self._ws, request, self._session_id, len(inputs))
+        turn, response_id = await self._consume(events, text_id, thinking_id)
         inputs.extend(copy.deepcopy(turn["_codex_items"]))
         self._previous = (response_id, options, inputs) if response_id else None
-        return turn
-
-    async def _request(self, body: dict) -> dict:
-        text_id, thinking_id = _next_stream_id(), _next_stream_id()
-        if self._use_ws:
-            try:
-                return await self._request_ws(body, text_id, thinking_id)
-            except (WebSocketException, OSError, json.JSONDecodeError) as exc:
-                await self._close_ws()
-                if isinstance(exc, InvalidStatus) and exc.response.status_code == 401:
-                    raise RuntimeError("codex: HTTP 401") from None
-                log.warning("[codex] WS %s, повтор через HTTP с полной историей", type(exc).__name__)
-            except BaseException:
-                # /stop: не оставлять на сокете события недочитанного ответа.
-                await self._close_ws()
-                raise
-        events = stream_response(self._client, body, self._session_id)
-        turn, _ = await self._consume(events, text_id, thinking_id)
         return turn
 
     async def _consume(self, events, text_id, thinking_id):
@@ -503,13 +486,10 @@ class CodexBackend(BaseBackend):
                 usage = event["response"].get("usage") or {}
                 input_tokens = usage.get("input_tokens") or 0
                 cached_tokens = (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0
-                log.info("[codex] ← вход %s (из кэша %s), выход %s", input_tokens, cached_tokens, usage.get("output_tokens"))
+                image_mode = (event["response"].get("image") or {}).get("context_compression")
+                log.info("[codex] ← вход %s (из кэша %s), выход %s, image.context_compression=%s",
+                         input_tokens, cached_tokens, usage.get("output_tokens"), image_mode)
                 await self.report_cache(cached_tokens, input_tokens)
-            elif kind == "response.incomplete":
-                raise BadFinishReason((event["response"].get("incomplete_details") or {}).get("reason"))
-            elif kind in ("response.failed", "error"):
-                detail = (event.get("response") or {}).get("error") or event
-                raise RuntimeError(f"codex: {kind}: {json.dumps(detail, ensure_ascii=False)[:500]}")
 
         if not completed:
             raise RuntimeError("codex: поток оборвался до response.completed")

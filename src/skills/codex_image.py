@@ -5,9 +5,8 @@ import contextlib
 import logging
 import os
 import tempfile
-import uuid
 
-from src.agent.backends.codex import http_client, stream_response
+from src.agent.backends.codex import request_once
 
 log = logging.getLogger(__name__)
 
@@ -44,11 +43,9 @@ class CodexImageSkill(Skill):
         }
         generated = None
         try:
-            async with http_client() as client:
-                async for event in stream_response(client, body, str(uuid.uuid4())):
-                    item = event.get("item") or {}
-                    if event.get("type") == "response.output_item.done" and item.get("type") == "image_generation_call":
-                        generated = item
+            for item in await request_once(body):
+                if item.get("type") == "image_generation_call":
+                    generated = item
         except Exception as e:
             log.warning("[codex_image] generation failed: %s", e, exc_info=True)
             return {"error": f"Ошибка генерации: {e}"}
