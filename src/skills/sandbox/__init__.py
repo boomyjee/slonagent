@@ -204,29 +204,21 @@ class SandboxSkill(Skill):
     async def get_context_prompt(self, user_text: str = "") -> str:
         lines = [
             "## Sandbox",
-            "Изолированный Docker-контейнер с правами root.",
-            "Персистентный — файлы, установленные пакеты и состояние сохраняются между вызовами.",
-            "Пути:",
-            "  /workspace — рабочая директория (чтение и запись).",
-            "  /mnt/ro/<drive>/<path> — папки хоста только для чтения.",
-            "  /mnt/rw/<drive>/<path> — папки хоста для чтения и записи.",
+            "Персистентный Docker-контейнер, root.",
+            "/workspace — рабочая папка (RW).",
         ]
         mounts = self._mounts()
         if mounts:
-            lines.append("Доступные хост-папки:")
+            lines.append("Хост-папки:")
             for host, container, ro in mounts:
                 lines.append(f"  - [{'RO' if ro else 'RW'}] {host}  →  {container}")
         lines.append(
-            "Чтобы добавить папку с хост-машины, попроси пользователя написать в чат:\n"
-            "  /config write sandbox.ro[] <абсолютный путь>   # только для чтения\n"
-            "  /config write sandbox.rw[] <абсолютный путь>   # для чтения и записи\n"
-            "При смене списка контейнер один раз пересоздаётся (state сохраняется через committed image)."
-        )
-        lines.append(
-            "Из Python доступны инструменты: `from agent import tools; tools.web_search(query='...')` → dict.\n"
-            "Python-скрипты в /workspace/tools/ автоматически становятся инструментами.\n"
-            "Перед тем как писать скилл — прочитай /slonagent/SKILLS.md "
-            "(это оглавление со ссылками на детали)."
+            "Для добавления папки попроси пользователя написать:\n"
+            "/config write sandbox.ro[] <абсолютный путь>\n"
+            "/config write sandbox.rw[] <абсолютный путь>\n"
+            "Контейнер пересоздастся с сохранением файлов.\n"
+            "Из Python: `from agent import tools; tools.web_search(query='...')` → dict.\n"
+            "Скиллы: /workspace/tools/. Перед созданием читай /slonagent/SKILLS.md."
         )
         return "\n".join(lines)
 
