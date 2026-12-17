@@ -789,7 +789,9 @@ class LogCompressor(BaseProvider):
         for turn in reversed(turns):
             if not seen_observed and self.observed_cutoff:
                 ts = turn.get("_timestamp")
-                seen_observed = ts and ts <= self.observed_cutoff
+                # Общий cutoff может пройти посреди задания этого треда. Обрезаем только до финального ответа.
+                seen_observed = (ts and ts <= self.observed_cutoff
+                                 and turn.get("role") == "assistant" and not turn.get("tool_calls"))
 
             if seen_observed:
                 cost = Memory.count_tokens([turn])

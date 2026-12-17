@@ -275,7 +275,18 @@ class TestLogCompressorCompress:
         await wait_for_observation(writer._consolidate([], cutoff=turns[1]["_timestamp"]))
         assert await reader.compress(turns) == turns[2:]
         writer.observed_cutoff = turns[2]["_timestamp"]
-        assert await reader.compress(turns) == turns[3:]
+        assert await reader.compress(turns) == turns[2:]  # вопрос уже обработан, ответ ещё нет
+        writer.observed_cutoff = turns[3]["_timestamp"]
+        assert await reader.compress(turns) == []
+
+    @pytest.mark.asyncio
+    async def test_cutoff_inside_tool_chain_keeps_request(self, tmp_path):
+        c = self._make_compressor(tmp_path, recent_tokens=0, min_recent_turns=0)
+        turns = make_turns(6)
+        turns[3]["tool_calls"] = [{"id": "read"}]
+        turns[4].update(role="tool", tool_call_id="read", content="result")
+        c.observed_cutoff = turns[4]["_timestamp"]
+        assert await c.compress(turns[:5]) == turns[2:5]
 
     @pytest.mark.asyncio
     async def test_observation_message_filtered(self, tmp_path):
