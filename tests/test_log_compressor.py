@@ -364,6 +364,19 @@ class TestLogCompressorConsolidate:
         c.agent.transport.send_memory_info.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_failed_log_replace_keeps_previous_log_and_notifies(self, tmp_path, monkeypatch):
+        c = self._make_compressor(tmp_path)
+        c._write_log("старые наблюдения")
+        monkeypatch.setattr(c, "_run_observer", AsyncMock(return_value="новые наблюдения"))
+        notify = AsyncMock()
+        monkeypatch.setattr(c.agent.transport, "send_memory_info", notify)
+        with patch("os.replace", side_effect=PermissionError("replace failed")):
+            await wait_for_observation(c._consolidate(make_turns(2)))
+        assert c._read_log() == "старые наблюдения"
+        assert not list(tmp_path.rglob("*.tmp"))
+        assert notify.await_args.args[0] == "Не смог обновить память: replace failed"
+
+    @pytest.mark.asyncio
     async def test_empty_observer_advances_cutoff(self, tmp_path, monkeypatch):
         c = self._make_compressor(tmp_path)
         self._mock_llm(c, "", monkeypatch)

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from agent import Skill, Agent
@@ -869,11 +870,15 @@ class LogCompressor(BaseProvider):
             return ""
 
     def _write_log(self, observations: str):
+        path = Path(self._log_path())
+        tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False)
         try:
-            with open(self._log_path(), "w", encoding="utf-8") as f:
-                f.write(observations)
-        except Exception as e:
-            log.warning("[LogCompressor] write LOG.md failed: %s", e, exc_info=True)
+            with tmp:
+                tmp.write(observations)
+            os.replace(tmp.name, path)
+        except Exception:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise  # _consolidate сообщит об ошибке в чат
 
     def _save_before_reflection(self, observations: str):
         """Полный LOG.md перед сжатием рефлектором -> memory/log/history/<дата_время>.md.
