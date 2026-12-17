@@ -25,6 +25,7 @@ _WEB_FILE_RE = re.compile(r"^WEB(?:_(.+))?\.json$")
 # цифры с точкой). Без '/'/'\\' — защита _history_path от traversal.
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
 _HISTORY_TAIL = 100
+_HISTORY_LIMIT = 500
 
 def file_response(path, request: Request, **kw):
     """FileResponse с ответом 304, если у браузера уже есть этот файл (If-None-Match / If-Modified-Since).
@@ -331,28 +332,45 @@ class WebFork:
         path = self._history_path(uuid)
         if path and os.path.exists(path): os.remove(path)
 
+    @staticmethod
+    def _read_tail(path: str, count: int) -> list[bytes]:
+        """Читаем с конца до перевода строки перед первым нужным событием."""
+        if not os.path.exists(path):
+            return []
+        chunks = []
+        newlines = 0
+        with open(path, "rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            while pos > 0 and newlines <= count:
+                size = min(pos, 4096)
+                pos -= size
+                f.seek(pos)
+                chunk = f.read(size)
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
+        return b"".join(reversed(chunks)).splitlines()[-count:]
+
     def _append_history(self, event: dict):
         path = self._history_path(event.get("thread_id", ""))
         if path is None:
             return
+        tmp = Path(f"{path}.{uuid.uuid4().hex}.tmp")
         try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            lines = self._read_tail(path, _HISTORY_LIMIT - 1)
+            lines.append(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+            tmp.write_bytes(b"\n".join(lines) + b"\n")
+            tmp.replace(path)
         except Exception as e:
             log.warning("[fork] persist %s failed: %s", path, e, exc_info=True)
+            tmp.unlink(missing_ok=True)
 
     def _load_history_tail(self, thread_id: str) -> list[dict]:
         """Последние _HISTORY_TAIL событий из WEB_<thread_id>.json."""
         path = self._history_path(thread_id)
-        if path is None or not os.path.exists(path):
+        if path is None:
             return []
         try:
-            with open(path, "rb") as f:
-                pos, buf = f.seek(0, 2), b""
-                while buf.count(b"\n") <= _HISTORY_TAIL and pos > 0:
-                    f.seek(pos := pos - (jump := min(pos, 4096)))
-                    buf = f.read(jump) + buf
-            return [json.loads(line) for line in buf.splitlines()[-_HISTORY_TAIL:] if line.strip()]
+            return [json.loads(line) for line in self._read_tail(path, _HISTORY_TAIL) if line.strip()]
         except Exception as e:
             log.warning("[fork] load %s failed: %s", path, e, exc_info=True)
             return []

@@ -484,6 +484,21 @@ class TestWebForkPersistence:
         assert [e["text"] for e in main_events] == ["main-msg"]
         assert [e["text"] for e in thread_events] == ["thread-msg"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("thread_id, count", [("", 500), ("abc", 3000)])
+    async def test_history_keeps_last_500_on_disk_and_serves_100(self, tmp_path, thread_id, count):
+        fork = _NoMountFork(ref_agent=_real_agent(tmp_path))
+        path = fork._history_path(thread_id)
+        with open(path, "w", encoding="utf-8") as f:
+            for i in range(count):
+                f.write(json.dumps({"id": i}) + "\n")
+        await fork.send({"type": "transport", "method": "send_message", "thread_id": thread_id, "text": "ёж\u2028ик"})
+        with open(path, encoding="utf-8") as f:
+            events = [json.loads(line) for line in f]
+        assert [e["id"] for e in events[:-1]] == list(range(count - 499, count))
+        assert events[-1]["text"] == "ёж\u2028ик"
+        assert json.loads((await fork._api_history(thread_id)).body)["events"] == events[-100:]
+
     def test_message_id_counter_is_epoch_ms(self, tmp_path):
         # Счётчик стартует от текущего unix-времени в мс, чтоб переживать
         # рестарты без чтения файлов.
