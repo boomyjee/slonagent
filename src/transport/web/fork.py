@@ -407,10 +407,19 @@ class WebFork:
         await asyncio.to_thread(self._save_with_gc, out_path, data)
         return file_id
 
+    def copy_upload(self, file_id: str, dest_path: str):
+        # В uploads лежит <uuid> или <uuid>.<расширение>.
+        with os.scandir(self.uploads_dir) as entries:
+            for entry in entries:
+                if entry.name.partition(".")[0] == file_id and entry.is_file(follow_symlinks=False):
+                    shutil.copyfile(entry.path, dest_path)
+                    return
+        raise FileNotFoundError(f"Вложение {file_id} не найдено (возможно, удалено через 24 ч)")
+
     @staticmethod
     def _attached_file_part(file_id: str, filename: str, field: str, mime: str, size: int,
                             content: str | None) -> dict:
-        attrs = (f'file_id="{file_id}" filename="{filename}" type="{field}" '
+        attrs = (f'file_id="web:{file_id}" filename="{filename}" type="{field}" '
                  f'mime_type="{mime}" size_bytes="{size}"')
         if content:
             text = f"<attached_file {attrs}>\n<content>\n{content}\n</content>\n</attached_file>"

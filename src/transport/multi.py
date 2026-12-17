@@ -68,6 +68,13 @@ class MultiTransport(BaseTransport):
         for t in self.transports:
             await t.send_app_url(url, text, button)
 
+    async def download_file(self, file_id: str, dest_path: str) -> bool | None:
+        for t in self.transports:
+            result = await t.download_file(file_id, dest_path)
+            if result is not None:
+                return result
+        return None
+
     async def send_images(self, paths):
         for t in self.transports:
             await t.send_images(paths)

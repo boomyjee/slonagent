@@ -1,17 +1,7 @@
-"""Скилы общие для любого WebTransport: ссылка на веб-интерфейс и скачивание
-файлов, пришедших от пользователя через чат."""
-
-import asyncio, logging, os, shutil
-
-from agent import Skill, bypass, tool
-
-log = logging.getLogger(__name__)
+from agent import Skill, bypass
 
 
 class WebTransportSkill(Skill):
-    """Скиллы общие для любого WebTransport: ссылка на веб-интерфейс и
-    скачивание файлов, пришедших от пользователя через чат."""
-
     def __init__(self, transport):
         self.transport = transport
         super().__init__()
@@ -19,28 +9,3 @@ class WebTransportSkill(Skill):
     @bypass("web", "Ссылка на веб-интерфейс", standalone=True)
     async def web_command(self, args: str) -> str:
         return f"🖥 {await self.transport.fork.get_url('/')}"
-
-    @tool(lambda self: "Скачать вложение по file_id из attached_file "
-          + ("в контейнер." if self.agent.sandbox else "на хост по абсолютному пути."))
-    async def download_file(self, file_id: str, dest_path: str):
-        uploads = self.transport.fork.uploads_dir
-        # Файл сохранён как <uuid>.<ext> или просто <uuid> (если без расширения).
-        matches = [e.path for e in os.scandir(uploads)
-                   if e.is_file() and (e.name == file_id or e.name.startswith(file_id + "."))]
-        if not matches:
-            return {"error": f"Файл с id={file_id} не найден (возможно, удалён по TTL=24h)"}
-        src = matches[0]
-
-        if self.agent.sandbox:
-            host_dest = self.agent.sandbox.resolve_path(dest_path)
-            if host_dest is None:
-                return {"error": f"Путь запрещён или недоступен: {dest_path}"}
-        else:
-            host_dest = os.path.abspath(dest_path)
-        dest_dir = os.path.dirname(host_dest)
-        if not os.path.isdir(dest_dir):
-            return {"error": f"Директория не существует: {dest_dir}"}
-
-        await asyncio.to_thread(shutil.copy, src, host_dest)
-        log.info("[web] download_file: %s → %s", src, host_dest)
-        return {"status": "ok", "saved_to": dest_path}

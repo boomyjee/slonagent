@@ -1,11 +1,4 @@
-"""TransportSkill — универсальный agent-side контракт «вывод от агента».
-
-Tool'ы (send_images/send_files/send_suggestions) ходят в self.agent.transport,
-который полиморфен — может быть конкретным транспортом или MultiTransport
-с фан-аутом на несколько каналов. Транспорт реализует методы (`send_images`
-и т.д.) на BaseTransport-уровне с каскадным дефолтом, конкретные транспорты
-(Telegram, Web) переопределяют где есть нативная поддержка.
-"""
+"""Общие инструменты для отправки сообщений и работы с вложениями через транспорт агента."""
 import os
 
 from src.agent.skill import Skill, tool
@@ -27,6 +20,28 @@ class TransportSkill(Skill):
                 return None, {"error": f"Файл не найден: {p}"}
             host_paths.append(host_path)
         return host_paths, None
+
+    @tool(lambda self: "Скачать вложение по file_id из attached_file "
+          + ("в контейнер." if self.agent.sandbox else "на хост по абсолютному пути."))
+    async def download_file(self, file_id: str, dest_path: str):
+        if self.agent.sandbox:
+            host_dest = self.agent.sandbox.resolve_path(dest_path, for_write=True)
+            if host_dest is None:
+                return {"error": f"Путь запрещён или недоступен: {dest_path}"}
+        else:
+            host_dest = os.path.abspath(dest_path)
+
+        dest_dir = os.path.dirname(host_dest)
+        if not os.path.isdir(dest_dir):
+            return {"error": f"Директория не существует: {dest_dir}"}
+
+        try:
+            saved = await self.agent.transport.download_file(file_id, host_dest)
+        except OSError as e:
+            return {"error": str(e)}
+        if not saved:
+            return {"error": "Неизвестный file_id. Передай его целиком из attached_file."}
+        return {"status": "ok", "saved_to": dest_path}
 
     @tool("Отправить альбом. Возможно сжатие; для оригиналов — transport_send_files.")
     async def send_images(self, paths: list[str]):

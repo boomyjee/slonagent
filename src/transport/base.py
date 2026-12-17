@@ -87,6 +87,10 @@ class BaseTransport:
     async def send_app_url(self, url: str, text: str, button: str = ""):
         await self.send_message(f"{text}: {url}")
 
+    async def download_file(self, file_id: str, dest_path: str) -> bool | None:
+        """None — чужой file_id, True — файл сохранён. При ошибке — исключение."""
+        return None
+
     async def send_images(self, paths: list[str]):
         """Default: fallback to send_files."""
         await self.send_files(paths)

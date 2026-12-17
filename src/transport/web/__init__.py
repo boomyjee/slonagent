@@ -1,6 +1,7 @@
 """Тонкий BaseTransport-адаптер: per-agent привязка + thread_id stamping.
 Вся фактическая работа (HTTP/WS, replay, uploads, dispatch) — в WebFork."""
 
+import asyncio
 import logging
 
 from src.transport.base import BaseTransport
@@ -86,6 +87,13 @@ class WebTransport(BaseTransport):
 
     async def thread_delete(self, uuid: str):
         await self.fork.thread_delete(uuid)
+
+    async def download_file(self, file_id: str, dest_path: str) -> bool | None:
+        prefix, _, raw_id = file_id.partition(":")
+        if prefix != "web" or not raw_id:
+            return None
+        await asyncio.to_thread(self.fork.copy_upload, raw_id, dest_path)
+        return True
 
     async def send_images(self, paths: list[str]):
         items = [self.fork.publish_file(p, compress_image=True) for p in paths]

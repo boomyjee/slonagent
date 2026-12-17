@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramMigrateToChat, TelegramRetryAfter, TelegramServerError
 from aiogram.types import Message, CallbackQuery, FSInputFile, InputMediaPhoto, InputMediaDocument, LinkPreviewOptions, MessageOriginUser, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat
-from agent import Skill, tool
+from agent import Skill
 from src.transport.base import BaseTransport
 
 
@@ -154,25 +154,6 @@ class TelegramSkill(Skill):
             return f"Ты работаешь в группе «{self._chat_title}», топик «{topic}»."
         return f"Ты работаешь в группе «{self._chat_title}»."
 
-    @tool(lambda self: "Скачать вложение по tg_file_id из attached_file "
-          + ("в контейнер." if self.agent.sandbox else "на хост по абсолютному пути."))
-    async def download_file(self, tg_file_id: str, dest_path: str):
-        if self.agent.sandbox:
-            host_dest = self.agent.sandbox.resolve_path(dest_path)
-            if host_dest is None:
-                return {"error": f"Путь запрещён или недоступен: {dest_path}"}
-        else:
-            host_dest = os.path.abspath(dest_path)
-
-        dest_dir = os.path.dirname(host_dest)
-        if not os.path.isdir(dest_dir):
-            return {"error": f"Директория не существует: {dest_dir}"}
-
-        tg_file = await self.transport.bot.get_file(tg_file_id)
-        await self.transport.bot.download_file(tg_file.file_path, host_dest)
-        logging.info("[skill] download_file: %s → %s", tg_file_id, host_dest)
-        return {"status": "ok", "saved_to": dest_path}
-
 
 class TelegramTransport(BaseTransport):
     bot: Bot = None
@@ -273,6 +254,14 @@ class TelegramTransport(BaseTransport):
 
     def get_skills(self):
         return [TelegramSkill(self)]
+
+    async def download_file(self, file_id: str, dest_path: str) -> bool | None:
+        prefix, _, raw_id = file_id.partition(":")
+        if prefix != "telegram" or not raw_id:
+            return None
+        tg_file = await self.bot.get_file(raw_id)
+        await self.bot.download_file(tg_file.file_path, dest_path)
+        return True
 
     async def send_images(self, paths):
         if not await self._ensure_chat_and_topic(): return
@@ -694,7 +683,7 @@ class TelegramTransport(BaseTransport):
 
             filename = f"photo_{attachment.file_unique_id}.jpg" if field == "photo" else getattr(attachment, "file_name", None)
             file_meta = {
-                "tg_file_id": attachment.file_id,
+                "file_id": f"telegram:{attachment.file_id}",
                 "filename": filename,
                 "type": field,
                 "mime_type": mimetypes.guess_type(filename or "")[0] or "application/octet-stream",
