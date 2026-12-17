@@ -2,7 +2,6 @@ import html
 import base64, io, os, re, asyncio, logging, json, mimetypes, uuid
 
 log = logging.getLogger(__name__)
-from typing import Annotated
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramMigrateToChat, TelegramRetryAfter, TelegramServerError
@@ -155,18 +154,9 @@ class TelegramSkill(Skill):
             return f"Ты работаешь в группе «{self._chat_title}», топик «{topic}»."
         return f"Ты работаешь в группе «{self._chat_title}»."
 
-    @tool(lambda self: (
-        "Скачать файл, отправленный пользователем. "
-        "dest_path — путь внутри контейнера (напр. /workspace/file.jpg)."
-        if self.agent.sandbox
-        else "Скачать файл, отправленный пользователем. "
-        "dest_path — абсолютный путь на хост-машине."
-    ))
-    async def download_file(
-        self,
-        tg_file_id: Annotated[str, "tg_file_id из метаданных прикреплённого файла."],
-        dest_path: Annotated[str, "Путь назначения для сохранения файла."],
-    ):
+    @tool(lambda self: "Скачать вложение по tg_file_id из attached_file "
+          + ("в контейнер." if self.agent.sandbox else "на хост по абсолютному пути."))
+    async def download_file(self, tg_file_id: str, dest_path: str):
         if self.agent.sandbox:
             host_dest = self.agent.sandbox.resolve_path(dest_path)
             if host_dest is None:

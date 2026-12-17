@@ -59,12 +59,8 @@ class WebSkill(Skill):
         self.api_key = api_key
         super().__init__()
 
-    @tool("Выполнить поиск в интернете. Возвращает заголовки, ссылки и описания.")
-    def search(
-        self,
-        query: Annotated[str, "Поисковый запрос"],
-        count: Annotated[int, "Количество результатов (1-20, по умолчанию 10)"] = 10,
-    ) -> dict:
+    @tool("Веб-поиск: 1–20 результатов, по умолчанию 10.")
+    def search(self, query: str, count: int = 10) -> dict:
         try:
             response = requests.get(
                 "https://api.search.brave.com/res/v1/web/search",
@@ -82,11 +78,11 @@ class WebSkill(Skill):
         except Exception as e:
             return {"error": str(e)}
 
-    @tool("Скачать и прочитать содержимое веб-страницы по URL. По умолчанию конвертирует HTML в markdown.")
+    @tool("Прочитать страницу или изображение по HTTP(S).")
     def fetch(
         self,
-        url: Annotated[str, "URL страницы"],
-        format: Annotated[str, "Формат: markdown (по умолчанию), text или html"] = "markdown",
+        url: str,
+        format: Annotated[str, "markdown (по умолчанию), text или html."] = "markdown",
     ) -> dict:
         if not url.startswith(("http://", "https://")):
             return {"error": "URL must start with http:// or https://"}

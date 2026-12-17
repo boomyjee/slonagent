@@ -11,13 +11,14 @@ class NanoBananaSkill(Skill):
         self.api_key = api_key
         super().__init__()
 
-    @tool("Сгенерировать изображение по текстовому описанию с помощью одной из моделей Nano Banana.")
+    @tool("Создать или изменить изображение. В песочнице пути относительно /workspace.")
     async def generate_image(
         self,
-        prompt: Annotated[str, "Подробное описание того, что должно быть на картинке."],
-        filename: Annotated[str, "Имя файла или путь внутри контейнера (например, '/workspace/art.png')."] = "generated_art.png",
-        model: Annotated[Literal["nano_banana", "nano_banana_2", "nano_banana_pro"], "Выбор модели: nano_banana (2.5 Flash - быстро), nano_banana_2 (3.1 Flash - качественно), nano_banana_pro (3 Pro - текст и логика)."] = "nano_banana",
-        images: Annotated[list[str], "Список путей к входным изображениям внутри контейнера (например, ['/workspace/photo.jpg']). Используется для редактирования или стилизации существующих картинок."] = None,
+        prompt: str,
+        filename: str = "generated_art.png",
+        model: Annotated[Literal["nano_banana", "nano_banana_2", "nano_banana_pro"],
+                         "nano_banana (2.5 Flash), nano_banana_2 (3.1 Flash), nano_banana_pro (3 Pro)."] = "nano_banana",
+        images: Annotated[list[str], "Пути к исходным изображениям."] = None,
     ) -> dict:
         """Генерация изображений через официальный API Google Gemini (семейство Nano Banana)."""
 

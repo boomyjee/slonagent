@@ -12,7 +12,6 @@ import logging
 import os
 import sys
 import tempfile
-from typing import Annotated
 
 from agent import Skill, tool
 
@@ -56,9 +55,6 @@ async def run_process(argv: list[str], cwd: str | None, timeout: int, stdin: str
     }
 
 
-_TIMEOUT_HINT = "Таймаут в секундах; по истечении команда убивается вместе с запущенными ею процессами."
-
-
 class HostSkill(Skill):
     def __init__(self, cwd: str | None = None):
         super().__init__()
@@ -72,26 +68,18 @@ class HostSkill(Skill):
 
     async def get_context_prompt(self, user_text: str = "") -> str:
         return (
-            f"Тулы host_* выполняются на самой хост-машине ({sys.platform}), не в контейнере. "
-            f"Рабочая папка — {self.cwd}: на хосте это тот же /workspace, что в песочнице."
+            f"host_* — хост ({sys.platform}), не контейнер. Рабочая папка: {self.cwd} (/workspace в песочнице). "
+            "timeout — 120 с по умолчанию. На Windows по таймауту завершается всё дерево процессов."
         )
 
-    @tool("Выполнить команду в системной оболочке хост-машины (cmd на Windows, sh на Linux/macOS).")
-    async def exec(
-        self,
-        command: Annotated[str, "Командная строка."],
-        timeout: Annotated[int, _TIMEOUT_HINT] = 120,
-    ) -> dict:
+    @tool("cmd на Windows, sh на Linux/macOS.")
+    async def exec(self, command: str, timeout: int = 120) -> dict:
         logging.info("HostSkill exec: %s", command)
         argv = ["cmd", "/d", "/s", "/c", command] if os.name == "nt" else ["sh", "-c", command]
         return await run_process(argv, self.cwd, timeout)
 
-    @tool("Выполнить команду PowerShell на хост-машине.")
-    async def powershell(
-        self,
-        command: Annotated[str, "Команда или скрипт PowerShell."],
-        timeout: Annotated[int, _TIMEOUT_HINT] = 120,
-    ) -> dict:
+    @tool("Скрипт PowerShell без профиля.")
+    async def powershell(self, command: str, timeout: int = 120) -> dict:
         logging.info("HostSkill powershell: %s", command)
         # Скрипт — файлом в UTF-8 с BOM: со stdin PowerShell читает в OEM-кодировке и портит кириллицу.
         # Первая строка — чтобы и вывод шёл в UTF-8.
@@ -106,11 +94,7 @@ class HostSkill(Skill):
         finally:
             os.remove(script_path)
 
-    @tool("Выполнить Python-код на хост-машине интерпретатором слона (его окружение и пакеты).")
-    async def python(
-        self,
-        code: Annotated[str, "Код на Python. Результат — то, что он напечатает."],
-        timeout: Annotated[int, _TIMEOUT_HINT] = 120,
-    ) -> dict:
+    @tool("Python в окружении Слона.")
+    async def python(self, code: str, timeout: int = 120) -> dict:
         logging.info("HostSkill python: %d симв.", len(code))
         return await run_process([sys.executable, "-X", "utf8", "-"], self.cwd, timeout, stdin=code)

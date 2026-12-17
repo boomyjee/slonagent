@@ -2,7 +2,6 @@
 файлов, пришедших от пользователя через чат."""
 
 import asyncio, logging, os, shutil
-from typing import Annotated
 
 from agent import Skill, bypass, tool
 
@@ -21,18 +20,9 @@ class WebTransportSkill(Skill):
     async def web_command(self, args: str) -> str:
         return f"🖥 {await self.transport.fork.get_url('/')}"
 
-    @tool(lambda self: (
-        "Скачать файл, прикреплённый пользователем в чате. "
-        "dest_path — путь внутри контейнера (напр. /workspace/file.jpg)."
-        if self.agent.sandbox
-        else "Скачать файл, прикреплённый пользователем в чате. "
-        "dest_path — абсолютный путь на хост-машине."
-    ))
-    async def download_file(
-        self,
-        file_id: Annotated[str, "id из метаданных attached_file."],
-        dest_path: Annotated[str, "Путь назначения для сохранения файла."],
-    ):
+    @tool(lambda self: "Скачать вложение по file_id из attached_file "
+          + ("в контейнер." if self.agent.sandbox else "на хост по абсолютному пути."))
+    async def download_file(self, file_id: str, dest_path: str):
         uploads = self.transport.fork.uploads_dir
         # Файл сохранён как <uuid>.<ext> или просто <uuid> (если без расширения).
         matches = [e.path for e in os.scandir(uploads)

@@ -172,12 +172,12 @@ class CronSkill(Skill):
         fname = f"CRON_{tid}.json" if tid else "CRON.json"
         return os.path.join(self.agent.memory.memory_dir, fname)
 
-    @tool("Запланировать задачу: агент проснётся в указанное время и выполнит заданное действие.")
+    @tool("Разбудить агента в этом треде. message — задание для него.")
     async def schedule_task(
         self,
-        message: Annotated[str, "Что агент должен сделать или сообщить пользователю в указанное время."],
-        scheduled_at: Annotated[str, "Время запуска в формате ISO 8601, например '2026-03-11T10:00:00'. Часовой пояс пользователя."],
-        repeat: Annotated[str, "Интервал повторения: 'once' — однократно, или произвольный интервал: '30m', '2h', '1d', '7d', '90s' и т.п. По умолчанию once."] = "once",
+        message: str,
+        scheduled_at: Annotated[str, "ISO 8601, местное время."],
+        repeat: Annotated[str, "once (по умолчанию) или интервал: 90s, 30m, 2h, 1d, 1w."] = "once",
     ) -> dict:
         try:
             dt = datetime.fromisoformat(scheduled_at).astimezone()
@@ -202,11 +202,8 @@ class CronSkill(Skill):
         log.info("[cron] scheduled task %s at %s repeat=%s", task["id"], scheduled_at, repeat)
         return {"status": "scheduled", "task_id": task["id"], "scheduled_at": dt.strftime("%Y-%m-%dT%H:%M:%S"), "repeat": repeat}
 
-    @tool("Отменить запланированную задачу по её ID.")
-    async def cancel_task(
-        self,
-        task_id: Annotated[str, "ID задачи, которую нужно отменить."],
-    ) -> dict:
+    @tool("Отменить задачу этого треда.")
+    async def cancel_task(self, task_id: str) -> dict:
         tasks = self._load_tasks(self._tasks_path)
         before = len(tasks)
         tasks = [t for t in tasks if t["id"] != task_id]
@@ -216,7 +213,7 @@ class CronSkill(Skill):
         log.info("[cron] cancelled task %s", task_id)
         return {"status": "cancelled", "task_id": task_id}
 
-    @tool("Показать список всех запланированных задач.")
+    @tool("Задачи этого треда.")
     async def list_tasks(self) -> dict:
         tasks = self._load_tasks(self._tasks_path)
         if not tasks:

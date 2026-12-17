@@ -223,6 +223,7 @@ class SandboxSkill(Skill):
             "При смене списка контейнер один раз пересоздаётся (state сохраняется через committed image)."
         )
         lines.append(
+            "Из Python доступны инструменты: `from agent import tools; tools.web_search(query='...')` → dict.\n"
             "Python-скрипты в /workspace/tools/ автоматически становятся инструментами.\n"
             "Перед тем как писать скилл — прочитай /slonagent/SKILLS.md "
             "(это оглавление со ссылками на детали)."
@@ -525,25 +526,13 @@ class SandboxSkill(Skill):
             logging.warning("[exec] не удалось записать /run/slonagent.env: %s",
                             proc.stderr.strip())
 
-    @tool(
-        "Выполнить команду внутри Docker-контейнера. "
-        "Всегда доступна директория /workspace. "
-        "Папки хост-машины монтируются по WSL-схеме: C:\\\\foo → /mnt/c/foo. "
-        "background=true для долгих команд (сборка, рендер на 5-10 минут) и долгоживущих процессов "
-        "(сервер, watcher — им timeout=0) — "
-        "вернёт shell_id сразу. Когда команда завершится, придёт сообщение с кодом возврата и "
-        "хвостом вывода — опрашивать не нужно. Вывод по ходу — sandbox_read_shell, "
-        "убить — sandbox_kill_shell. "
-        "Из python-скрипта доступны твои тулы: `from agent import tools; r = tools.web_search(query='...')` "
-        "вернёт dict с ответом тула — так можно за одну команду вызвать несколько тулов, обработать "
-        "ответы и напечатать только нужное."
-    )
+    @tool("Команда в контейнере. При background=true код выхода и хвост вывода придут автоматически.")
     async def exec(
         self,
-        command: Annotated[str, "Строка команды для выполнения (bash/sh синтаксис)."],
-        timeout: Annotated[int, "Таймаут в секундах: по умолчанию 120, в background-режиме 900. По истечении команда убивается. В background-режиме 0 — без ограничения (сервер, watcher)."] = None,
-        workdir: Annotated[str, "Рабочая директория внутри контейнера (по умолчанию /workspace)."] = "/workspace",
-        background: Annotated[bool, "Запустить в фоне и сразу вернуть shell_id."] = False,
+        command: str,
+        timeout: Annotated[int, "Секунды. В фоне 0 — без ограничения."] = None,
+        workdir: str = "/workspace",
+        background: bool = False,
     ):
         try:
             await self._ensure_container()
@@ -666,15 +655,8 @@ class SandboxSkill(Skill):
         finally:
             self._shell_watchers.pop(shell_id, None)
 
-    @tool("Прочитать накопленный вывод фоновой команды по shell_id из exec(background=true). "
-          "Возвращает {output, alive, exit_code, lines_total}; exit_code — null, пока команда "
-          "работает или если её убили.")
-    async def read_shell(
-        self,
-        shell_id: Annotated[str, "shell_id из exec(background=true)."],
-        offset: Annotated[int, "С какой строки читать (1-based, по умолчанию 1)."] = 1,
-        limit: Annotated[int, "Максимум строк (по умолчанию 500)."] = 500,
-    ):
+    @tool("Вывод и статус фоновой команды. Строки с 1, по умолчанию 500.")
+    async def read_shell(self, shell_id: str, offset: int = 1, limit: int = 500):
         if not re.fullmatch(r"sh_[a-z2-7]+", shell_id):
             return {"error": f"Невалидный shell_id: {shell_id}"}
         log_path = f"{_SHELL_LOG_DIR}/{shell_id}.log"
@@ -711,12 +693,8 @@ class SandboxSkill(Skill):
         return {"output": "\n".join(lines), "alive": alive, "exit_code": exit_code,
                 "lines_total": total, "offset": offset}
 
-    @tool("Прибить фоновую команду по shell_id вместе с её дочерними процессами. "
-          "SIGTERM, через 0.5с SIGKILL выжившим. Сообщение о завершении не придёт.")
-    async def kill_shell(
-        self,
-        shell_id: Annotated[str, "shell_id из exec(background=true)."],
-    ):
+    @tool("Остановить фоновую команду с дочерними процессами. Уведомления не будет.")
+    async def kill_shell(self, shell_id: str):
         if not re.fullmatch(r"sh_[a-z2-7]+", shell_id):
             return {"error": f"Невалидный shell_id: {shell_id}"}
         watcher = self._shell_watchers.pop(shell_id, None)
@@ -746,14 +724,8 @@ class SandboxSkill(Skill):
             return None, {"error": f"Файл не найден: {path}"}
         return host_path, None
 
-    @tool("Прочитать файл. Текстовые файлы возвращают содержимое с префиксом номера строки "
-          "(`<lineno>→<line>`), изображения передаются в LLM для анализа.")
-    def read(
-        self,
-        path: Annotated[str, "Путь к файлу (например /workspace/notes.txt или /mnt/c/project/main.py)."],
-        offset: Annotated[int, "Начальная строка (1-based). По умолчанию 1."] = 1,
-        limit: Annotated[int, "Максимальное число строк. По умолчанию 2000."] = 2000,
-    ):
+    @tool("Прочитать изображение или текст с номерами строк. Строки с 1, по умолчанию 2000.")
+    def read(self, path: str, offset: int = 1, limit: int = 2000):
         host_path, err = self._check_path(path)
         if err:
             return err
@@ -782,14 +754,8 @@ class SandboxSkill(Skill):
         except Exception as e:
             return {"error": str(e)}
 
-    @tool("Заменить текст в файле. old_string должен быть уникальным фрагментом файла.")
-    def edit(
-        self,
-        path: Annotated[str, "Путь к файлу."],
-        old_string: Annotated[str, "Текст для замены (должен быть уникальным в файле)."],
-        new_string: Annotated[str, "Новый текст."],
-        replace_all: Annotated[bool, "Заменить все вхождения (по умолчанию false)."] = False,
-    ):
+    @tool("Заменить текст в файле. Без replace_all требуется одно совпадение.")
+    def edit(self, path: str, old_string: str, new_string: str, replace_all: bool = False):
         host_path, err = self._check_path(path, for_write=True)
         if err:
             return err
@@ -808,14 +774,8 @@ class SandboxSkill(Skill):
         except Exception as e:
             return {"error": str(e)}
 
-    @tool("Применить несколько edit-операций к файлу атомарно. "
-          "edits — список {old_string, new_string, replace_all?}. "
-          "Если хоть одна не сматчится — НИКАКАЯ не применяется (rollback в памяти до записи).")
-    def multi_edit(
-        self,
-        path: Annotated[str, "Путь к файлу."],
-        edits: Annotated[list[dict], "Список объектов {old_string, new_string, replace_all?:bool}. Применяются последовательно."],
-    ):
+    @tool("Замены {old_string, new_string, replace_all?} в одном файле по порядку: все или ни одной.")
+    def multi_edit(self, path: str, edits: list[dict]):
         host_path, err = self._check_path(path, for_write=True)
         if err:
             return err
@@ -846,12 +806,8 @@ class SandboxSkill(Skill):
         except Exception as e:
             return {"error": str(e)}
 
-    @tool("Создать новый файл или полностью перезаписать существующий.")
-    def write(
-        self,
-        path: Annotated[str, "Путь к файлу."],
-        content: Annotated[str, "Содержимое файла."],
-    ):
+    @tool("Создать или перезаписать файл.")
+    def write(self, path: str, content: str):
         host_path, err = self._check_path(path, for_write=True, must_exist=False)
         if err:
             return err
@@ -893,26 +849,22 @@ class SandboxSkill(Skill):
         "xml": ["*.xml"],
     }
 
-    @tool("Поиск текста по файлам (regex). "
-          "Дефолтный output_mode='files_with_matches' возвращает только пути (отсортировано по mtime). "
-          "'content' возвращает строки с номерами + контекстом (-A/-B/-C или context). "
-          "'count' возвращает счётчик матчей по файлам. "
-          "Авто-исключаются VCS и тяжёлые служебные директории (.git, .venv, node_modules и т.п.).")
+    @tool("Поиск по regex в файле или каталоге. Пропускает VCS, venv, node_modules и др.")
     async def grep(
         self,
-        pattern: Annotated[str, "Регулярное выражение для поиска."],
-        path: Annotated[str, "Путь к файлу или директории."],
-        glob: Annotated[str, "Glob-фильтр файлов, например '*.py' или '*.{ts,tsx}'."] = "",
-        type: Annotated[str, "Тип файлов (rg --type): py, js, ts, rust, go, java, c, cpp, rb, sh, html, css, json, yaml, md, toml, xml."] = "",
-        output_mode: Annotated[str, "'content' | 'files_with_matches' (дефолт) | 'count'."] = "files_with_matches",
-        head_limit: Annotated[int, "Максимум результатов. По умолчанию 250. 0 = без лимита."] = 250,
-        offset: Annotated[int, "Сколько результатов пропустить (для пагинации). По умолчанию 0."] = 0,
-        context: Annotated[int, "Симметричный контекст (-C): N строк до и после. Применяется в content."] = 0,
-        before: Annotated[int, "Контекст перед матчем (-B). Игнорируется если задан context."] = 0,
-        after: Annotated[int, "Контекст после матча (-A). Игнорируется если задан context."] = 0,
-        case_insensitive: Annotated[bool, "Регистронезависимый поиск (-i)."] = False,
-        line_numbers: Annotated[bool, "Показывать номера строк в content-режиме (-n). Дефолт true."] = True,
-        multiline: Annotated[bool, "Многострочный матчинг (-U --multiline-dotall)."] = False,
+        pattern: str,
+        path: str,
+        glob: Annotated[str, "Маска имени, например *.py, без {a,b}."] = "",
+        type: Annotated[str, "Тип файла, например py, js, ts."] = "",
+        output_mode: Annotated[str, "files_with_matches (по умолчанию), content или count."] = "files_with_matches",
+        head_limit: Annotated[int, "По умолчанию 250, 0 — все."] = 250,
+        offset: int = 0,
+        context: Annotated[int, "Строки до и после в content. Имеет приоритет над before/after."] = 0,
+        before: int = 0,
+        after: int = 0,
+        case_insensitive: bool = False,
+        line_numbers: bool = True,
+        multiline: Annotated[bool, "Включает DOTALL, контекст не выводится."] = False,
     ):
         import re, fnmatch
         host_path, err = self._check_path(path)
@@ -1050,14 +1002,8 @@ class SandboxSkill(Skill):
         # Скан больших деревьев занимает минуты — не блокируем event loop.
         return await asyncio.to_thread(_scan)
 
-    @tool("Найти файлы по glob-паттерну. Поддерживает '**' для рекурсии и {a,b} для альтернатив. "
-          "Сортирует по mtime (oldest first, как rg --sort=modified). "
-          "Авто-исключаются VCS и тяжёлые служебные директории (.git, .venv и т.п.). Лимит 100, флаг truncated если обрезано.")
-    async def glob(
-        self,
-        pattern: Annotated[str, "Glob-паттерн, например **/*.py или *.{ts,tsx}."],
-        path: Annotated[str, "Директория для поиска."],
-    ):
+    @tool("Найти файлы в каталоге по glob (** и {a,b}). До 100 по mtime от старых к новым, без служебных папок.")
+    async def glob(self, pattern: str, path: str):
         import glob as glob_module
         host_path, err = self._check_path(path)
         if err:

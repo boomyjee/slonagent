@@ -5,8 +5,6 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
-from typing import Annotated
-
 from agent import Agent, Skill, tool
 from src.transport.web import WebTransport, WebFork
 from src.transport.web.fork import file_response
@@ -75,34 +73,18 @@ class DashboardSkill(Skill):
             return ""
         url = await fork.get_url("")
         return (
-            f"У тебя есть веб-доступ к файлам песочницы по схеме {url}/~<container-path>: "
-            f"например {url}/~/workspace/index.html отдаст /workspace/index.html, "
-            f"{url}/~/mnt/ro/foo.txt — файл из ro-маунта /mnt/ro/foo.txt. "
-            "Любой .py-файл по такому URL исполняется как CGI-скрипт в песочнице — "
-            "доступны globals `request` (.method/.path/.query/.headers/.cookies/.body), "
-            "`header(name, value)` для ответных заголовков, всё из `print()` уходит в body. "
-            f"Там же есть вебхук {url}/web-hook — POST-запрос на него придёт тебе как сообщение. "
-            "Используй это для создания интерактивных веб-приложений. "
-            f"Если запустишь внутри сандбокса свой сервер на 127.0.0.1:PORT "
-            f"(http/https или ws/wss), он доступен снаружи по {url}/sandbox/PORT/ — "
-            "порты контейнера наружу не проброшены, но dashboard проксирует HTTP и WebSocket "
-            "через обратный туннель автоматически."
+            f"Базовый URL песочницы: {url}. Допиши к нему:\n"
+            "/~<абсолютный путь> — файл, например /~/workspace/index.html. "
+            ".py выполняется как CGI: request.{method,path,query,headers,cookies,body}, "
+            "header(name, value) для заголовков ответа, print() для тела.\n"
+            "/web-hook — POST придёт тебе сообщением.\n"
+            "/sandbox/PORT/ — прокси HTTP(S) и WebSocket к 127.0.0.1:PORT в контейнере."
         )
 
-    @tool(
-        "Открыть вкладку в дашборде у пользователя. Если такая уже есть — "
-        "переключиться на неё и обновить содержимое. URI-схема:\n"
-        "  /<path>                       — файл (Editor)\n"
-        "  git:<path>                    — git-панель (diff, log, status)\n"
-        "  git-show:<repo>:<ref>:<file>  — файл на конкретном коммите\n"
-        "  git-blame:<path>              — blame\n"
-        "  url:<full url>                — встраиваемая страница (iframe)\n"
-        "  logs                          — лог-панель"
-    )
-    async def open_tab(
-        self,
-        uri: Annotated[str, "URI вкладки по схеме выше."],
-    ) -> str:
+    @tool("Открыть вкладку дашборда или переключиться на неё и обновить. "
+          "URI: /<path> (файл), git:<path> (diff/log/status), git-show:<repo>:<ref>:<file>, "
+          "git-blame:<path>, url:<полный URL> (iframe), logs.")
+    async def open_tab(self, uri: str) -> str:
         try:
             await self.transport.fork.send_targeted({"type": "open_tab", "uri": uri})
         except RuntimeError as e:

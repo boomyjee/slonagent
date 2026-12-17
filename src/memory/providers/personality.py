@@ -115,8 +115,8 @@ class PersonalityProvider(BaseProvider):
 
         return "\n\n".join(parts)
 
-    @tool("Активировать субличности. Перечисленные загружаются в контекст, остальные автоматически деактивируются.")
-    def load(self, names: Annotated[list[str], "Список имён субличностей для активации"]) -> dict:
+    @tool("Активировать перечисленные субличности, остальные отключить.")
+    def load(self, names: list[str]) -> dict:
         available = self._list()
         unknown = [n for n in names if n not in available]
         if unknown:
@@ -126,12 +126,8 @@ class PersonalityProvider(BaseProvider):
         log.info("[PersonalityProvider] активные: %s", self._active)
         return {"active": self._active}
 
-    @tool("Обновить содержимое активной субличности.")
-    def update(
-        self,
-        name: Annotated[str, "Имя субличности"],
-        content: Annotated[str, "Полное новое содержимое субличности"],
-    ) -> dict:
+    @tool("Полностью заменить текст активной субличности.")
+    def update(self, name: str, content: str) -> dict:
         if name not in self._active:
             return {"error": f"Субличность '{name}' не активна. Активные: {self._active}. Сначала вызови personality_load."}
         if not os.path.exists(self._path(name)):
@@ -141,18 +137,8 @@ class PersonalityProvider(BaseProvider):
         log.info("[PersonalityProvider] обновлена: %s", name)
         return {"updated": name}
 
-    @tool(
-        "Точечно редактировать субличность без полной перезаписи. "
-        "old='' → вставить new в конец. "
-        "new='' → удалить точное вхождение old. "
-        "Оба заданы → заменить первое вхождение old на new."
-    )
-    def replace(
-        self,
-        name: Annotated[str, "Имя субличности"],
-        old: Annotated[str, "Точный текст для поиска (пустая строка — вставка в конец)"],
-        new: Annotated[str, "Новый текст (пустая строка — удаление)"],
-    ) -> dict:
+    @tool("Заменить первое точное совпадение. old='' — дописать в конец, new='' — удалить.")
+    def replace(self, name: str, old: str, new: str) -> dict:
         if not os.path.exists(self._path(name)):
             return {"error": f"Субличность '{name}' не найдена."}
         description, content = self._read(name)
@@ -168,12 +154,12 @@ class PersonalityProvider(BaseProvider):
         log.info("[PersonalityProvider] replace: %s", name)
         return {"ok": True}
 
-    @tool("Создать новую субличность.")
+    @tool("Создать субличность.")
     def create(
         self,
-        name: Annotated[str, "Имя субличности (латиница, snake_case, без пробелов)"],
-        description: Annotated[str, "Короткое описание (1 строка)"],
-        content: Annotated[str, "Начальное содержимое субличности"],
+        name: Annotated[str, "Латиница, snake_case."],
+        description: Annotated[str, "Одна строка."],
+        content: str,
     ) -> dict:
         if os.path.exists(self._path(name)):
             return {"error": f"Субличность '{name}' уже существует. Для обновления используй personality_update."}

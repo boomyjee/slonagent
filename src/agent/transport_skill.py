@@ -7,7 +7,6 @@ Tool'ы (send_images/send_files/send_suggestions) ходят в self.agent.trans
 (Telegram, Web) переопределяют где есть нативная поддержка.
 """
 import os
-from typing import Annotated
 
 from src.agent.skill import Skill, tool
 
@@ -29,40 +28,21 @@ class TransportSkill(Skill):
             host_paths.append(host_path)
         return host_paths, None
 
-    @tool(
-        "Отправить пользователю одно или несколько изображений (альбом). "
-        "Транспорт может пережать их под preview — если нужен оригинал без потерь, "
-        "используй send_files."
-    )
-    async def send_images(
-        self,
-        paths: Annotated[list[str], "Список путей к изображениям."],
-    ):
+    @tool("Отправить альбом. Возможно сжатие; для оригиналов — transport_send_files.")
+    async def send_images(self, paths: list[str]):
         host_paths, err = self._resolve_paths(paths)
         if err: return err
         await self.agent.transport.send_images(host_paths)
         return {"status": "ok"}
 
-    @tool("Отправить пользователю один или несколько файлов как группу.")
-    async def send_files(
-        self,
-        paths: Annotated[list[str], "Список путей к файлам."],
-    ):
+    @tool("Отправить файлы одной группой.")
+    async def send_files(self, paths: list[str]):
         host_paths, err = self._resolve_paths(paths)
         if err: return err
         await self.agent.transport.send_files(host_paths)
         return {"status": "ok"}
 
-    @tool(
-        "Предложить пользователю варианты ответа. "
-        "Ответ юзера приходит как обычное сообщение. "
-        "В транспортах с UI (Telegram) — отрисуется как кнопки; "
-        "без UI — текстом нумерованным списком."
-    )
-    async def send_suggestions(
-        self,
-        text: Annotated[str, "Сообщение перед вариантами."],
-        options: Annotated[list[str], "Варианты ответа."],
-    ):
+    @tool("Предложить ответы кнопками или списком. Выбор придёт сообщением.")
+    async def send_suggestions(self, text: str, options: list[str]):
         await self.agent.transport.send_suggestions(text, options)
         return {"status": "ok"}
