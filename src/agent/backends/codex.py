@@ -132,6 +132,10 @@ async def _connect(headers):
             _RESPONSES_URL, proxy=_proxy(),
             additional_headers={**headers, "OpenAI-Beta": "responses_websockets=2026-02-06"},
             open_timeout=30, close_timeout=2, max_size=32 * 1024 * 1024, compression=None,
+            # Как codex CLI: свои пинги не шлём, только отвечаем на пинги сервера. Пока запрос
+            # в работе, сервер может не отвечать на пинг дольше 20 с, и websockets по умолчанию
+            # рвёт соединение с 1011. Зависание ловят таймауты send/recv по 600 с.
+            ping_interval=None,
         )
     except InvalidStatus as exc:
         if exc.response.status_code == 401:
