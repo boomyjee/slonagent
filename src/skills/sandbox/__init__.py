@@ -518,11 +518,12 @@ class SandboxSkill(Skill):
             logging.warning("[exec] не удалось записать /run/slonagent.env: %s",
                             proc.stderr.strip())
 
-    @tool("Команда в контейнере. При background=true код выхода и хвост вывода придут автоматически.")
+    @tool("Команда в контейнере. При background=true код выхода и хвост вывода придут автоматически. "
+          "timeout по умолчанию 120 с, в фоне 900 с, 0 — без ограничения.")
     async def exec(
         self,
         command: str,
-        timeout: Annotated[int, "Секунды. В фоне 0 — без ограничения."] = None,
+        timeout: int = None,
         workdir: str = "/workspace",
         background: bool = False,
     ):
