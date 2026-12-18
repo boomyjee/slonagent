@@ -40,6 +40,9 @@ class PassthroughCompressor(Skill):
     async def compress(self, turns):
         return turns
 
+    async def add_turn(self, turn):
+        pass
+
 
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6")
 
@@ -120,12 +123,30 @@ class TestStateFile:
 # _sync_claude_session — выравнивание памяти и claude jsonl
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _entry(kind: str, uuid: str, *blocks) -> dict:
+    """Запись сессии Claude (jsonl)."""
+    return {"type": kind, "uuid": uuid, "message": {"role": kind, "content": list(blocks)}}
+
+
+def _ask(uuid: str, text: str = "q") -> dict:
+    return _entry("user", uuid, {"type": "text", "text": text})
+
+
+def _say(uuid: str, text: str = "a") -> dict:
+    return _entry("assistant", uuid, {"type": "text", "text": text})
+
+
+def _call(uuid: str, call_id: str) -> dict:
+    return _entry("assistant", uuid, {"type": "tool_use", "id": call_id})
+
+
+def _result(uuid: str, call_id: str) -> dict:
+    return _entry("user", uuid, {"type": "tool_result", "tool_use_id": call_id})
+
+
 class TestSyncDesync:
-    """_sync_claude_session сравнивает UUID-ы памяти с claude jsonl в ФАЙЛОВОМ
-    порядке (память пишет turn'ы в порядке стрима SDK, claude кладёт их в jsonl
-    тем же порядком). По timestamp сортировать нельзя: у tool_result timestamp —
-    время завершения, и долгий тул рядом с мгновенным фейлом даёт обратный
-    порядок относительно памяти → ложный desync."""
+    """_sync_claude_session: память = CURRENT + NEW, сессия Claude = COMPRESSED + CURRENT.
+    Сравниваются ответы и результаты тулов. Совпало — COMPRESSED вырезается, иначе ошибка."""
 
     @staticmethod
     def _write_jsonl(backend, sid: str, entries: list[dict]) -> str:
@@ -140,84 +161,104 @@ class TestSyncDesync:
                 f.write(json.dumps(e) + "\n")
         return path
 
-    @staticmethod
-    def _result_entry(uuid: str, tool_use_id: str, ts: str) -> dict:
-        return {"type": "user", "uuid": uuid, "timestamp": ts, "message": {
-            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id}]}}
+    async def _sync(self, agent, entries: list[dict]):
+        """Синк на временной сессии; возвращает (вырезано строк, что осталось в сессии)."""
+        backend = agent.backend_impl
+        path = self._write_jsonl(backend, "sess-test", entries)
+        try:
+            pruned = await backend._sync_claude_session("sess-test")
+            with open(path, encoding="utf-8") as f:
+                return pruned, [json.loads(line) for line in f]
+        finally:
+            os.remove(path)
 
     @pytest.mark.asyncio
-    async def test_parallel_result_cluster_reordered_no_desync(self):
-        """Кейс из прода + 03543ee: два параллельных тула. sandbox_exec завис на
-        120с (timestamp позже), WebSearch упал мгновенно. Память: tool_call'ы A,B,
-        потом результаты C (sandbox), D (websearch). А в jsonl claude положил
-        кластер результатов в ОБРАТНОМ порядке (D, потом C) — и по флашу, и по
-        времени. Порядок параллельных результатов не определён → не desync."""
+    async def test_parallel_results_in_any_order_match(self):
+        # Порядок параллельных результатов не определён: Claude флашит их как попало.
         agent = make_agent()
-        backend = agent.backend_impl
-        sid = "sess-parallel"
         agent.memory._turns[:] = [
-            {"role": "assistant", "tool_calls": [{"id": "t_sb"}], "_uuid": "A"},
-            {"role": "assistant", "tool_calls": [{"id": "t_ws"}], "_uuid": "B"},
-            {"role": "tool", "tool_call_id": "t_sb", "_uuid": "C"},  # sandbox result
-            {"role": "tool", "tool_call_id": "t_ws", "_uuid": "D"},  # websearch result
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "tool_calls": [{"id": "t1"}], "_uuid": "A"},
+            {"role": "assistant", "tool_calls": [{"id": "t2"}], "_uuid": "B"},
+            {"role": "tool", "tool_call_id": "t1", "_uuid": "C"},
+            {"role": "tool", "tool_call_id": "t2", "_uuid": "D"},
         ]
-        jsonl = self._write_jsonl(backend, sid, [
-            {"type": "assistant", "uuid": "A", "timestamp": "2026-06-27T09:21:00.000Z"},
-            {"type": "assistant", "uuid": "B", "timestamp": "2026-06-27T09:21:01.000Z"},
-            self._result_entry("D", "t_ws", "2026-06-27T09:21:02.000Z"),  # websearch первым
-            self._result_entry("C", "t_sb", "2026-06-27T09:23:00.000Z"),  # sandbox позже
+        pruned, _ = await self._sync(agent, [
+            _ask("U"), _call("A", "t1"), _call("B", "t2"), _result("D", "t2"), _result("C", "t1"),
         ])
-        agent.transport.send_memory_info = AsyncMock()
-        try:
-            pruned = await backend._sync_claude_session(sid)
-        finally:
-            os.remove(jsonl)
-
-        assert pruned == 0
-        agent.transport.send_memory_info.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_empty_memory_is_noop(self):
-        """Пустая память — one-shot start: синк ничего не делает (для эфемерных
-        агентов сессию подчищает __del__/GC, а не синк)."""
-        agent = make_agent()
-        backend = agent.backend_impl
-        agent.memory._turns[:] = []
-        sid = "sess-oneshot"
-        jsonl = self._write_jsonl(backend, sid, [
-            {"type": "user", "uuid": "x", "timestamp": "2026-06-27T09:00:00.000Z"},
-        ])
-        try:
-            pruned = await backend._sync_claude_session(sid)
-        finally:
-            os.remove(jsonl)
         assert pruned == 0
 
     @pytest.mark.asyncio
-    async def test_genuine_reorder_triggers_desync(self):
-        """Реальная перестановка: память [A, B], а в jsonl они в обратном
-        файловом порядке [B, A]. Это не объясняется параллельным кластером —
-        строгое сравнение должно поймать desync."""
+    async def test_new_conversation(self):
         agent = make_agent()
-        backend = agent.backend_impl
-        sid = "sess-reorder"
-        agent.memory._turns[:] = [
-            {"role": "assistant", "content": "x", "_uuid": "A"},
-            {"role": "assistant", "content": "y", "_uuid": "B"},
-        ]
-        jsonl = self._write_jsonl(backend, sid, [
-            {"uuid": "B", "timestamp": "2026-06-27T09:21:00.000Z"},
-            {"uuid": "A", "timestamp": "2026-06-27T09:21:01.000Z"},
-        ])
-        agent.transport.send_memory_info = AsyncMock()
-        try:
-            await backend._sync_claude_session(sid)
-        finally:
-            os.remove(jsonl)
+        agent.memory._turns[:] = [{"role": "user", "content": "q"}]
+        assert (await self._sync(agent, [{"type": "queue-operation"}]))[0] == 0
 
-        agent.transport.send_memory_info.assert_called_once()
-        reason = agent.transport.send_memory_info.call_args.args[0]
-        assert "synced-позиции" in reason
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("memory, session", [
+        # У Claude диалог, которого в памяти нет.
+        ([{"role": "user", "content": "q"}], [_ask("U"), _say("X")]),
+        # Ответы переставлены.
+        ([{"role": "assistant", "content": "x", "_uuid": "A"}, {"role": "assistant", "content": "y", "_uuid": "B"}],
+         [_say("B"), _say("A")]),
+        # Claude ушёл вперёд: в сессии ответ, которого нет в памяти.
+        ([{"role": "assistant", "content": "x", "_uuid": "A"}], [_say("A"), _say("B")]),
+        # Отвечала другая модель: ответ без UUID.
+        ([{"role": "assistant", "content": "x", "_uuid": "A"}, {"role": "assistant", "content": "чужой"}],
+         [_say("A")]),
+        # Сессии Claude нет, а ответы с UUID есть.
+        ([{"role": "assistant", "content": "x", "_uuid": "A"}], []),
+    ])
+    async def test_divergence_stops_the_request(self, memory, session):
+        agent = make_agent()
+        agent.memory._turns[:] = memory
+        with pytest.raises(RuntimeError, match="разошлась с памятью"):
+            await self._sync(agent, session)
+
+    @pytest.mark.asyncio
+    async def test_records_absent_from_memory_by_design_are_skipped(self):
+        agent = make_agent()
+        agent.memory._turns[:] = [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "tool_calls": [{"id": "t1"}], "_uuid": "A"},
+            {"role": "tool", "tool_call_id": "t1", "content": "[прервано]"},  # заглушка без UUID
+            {"role": "user", "content": "дальше"},
+            {"role": "assistant", "content": "ок", "_uuid": "B"},
+        ]
+        pruned, _ = await self._sync(agent, [
+            _ask("U1"),
+            _entry("assistant", "think", {"type": "thinking", "thinking": ""}),
+            _call("A", "t1"),
+            _result("R", "t1"),  # у слона этот вызов закрыт заглушкой
+            _ask("stop", "[Request interrupted by user]"),
+            {"type": "system", "uuid": "err", "subtype": "api_error"},
+            {"type": "attachment", "uuid": "att"},
+            _ask("U2", "дальше"),
+            _say("B", "ок"),
+        ])
+        assert pruned == 0
+
+    @pytest.mark.asyncio
+    async def test_compressed_part_is_cut_like_claude_compaction(self):
+        # COMPRESSED режется до запроса, с которого начинается CURRENT. Служебные строки до него —
+        # как их стирает сжатие Claude Code: boundary-cleared целиком, у last-wins остаётся последняя,
+        # незнакомые остаются.
+        agent = make_agent()
+        agent.memory._turns[:] = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "_uuid": "A"}]
+        pruned, left = await self._sync(agent, [
+            {"type": "api-request", "id": "r1"},
+            {"type": "mode", "mode": "old"},
+            {"type": "cost-state", "totalCostUSD": 1},
+            {"type": "unknown-kind"},
+            _ask("old-q"),
+            _say("old-a"),
+            _ask("U"),
+            _say("A"),
+            {"type": "mode", "mode": "new"},
+        ])
+        assert pruned == 4
+        assert left == [{"type": "cost-state", "totalCostUSD": 1}, {"type": "unknown-kind"},
+                        _ask("U"), _say("A"), {"type": "mode", "mode": "new"}]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -430,6 +471,51 @@ class TestLlmBlockConversion:
             "content": "hello",
             "_uuid": "u1",
         }]
+
+    @pytest.mark.asyncio
+    async def test_sent_request_without_answer_is_not_sent_again(self, mock_client_class):
+        # /stop до первого слова: ответа нет, но U1 Claude уже получил — со следующим ходом уходит только U2.
+        _, client = mock_client_class
+        client.receive_response = lambda: aiter_messages([ResultMessage(
+            subtype="success", duration_ms=0, duration_api_ms=0, is_error=False, num_turns=1,
+            session_id="s", total_cost_usd=0.0, usage={}, result=None, uuid="r1")])
+        agent = make_agent()
+        agent.memory._turns.append({"role": "user", "content": "U1", "_timestamp": "t1"})
+        await agent.llm()
+        agent.memory._turns.append({"role": "user", "content": "U2", "_timestamp": "t2"})
+
+        await agent.llm()
+
+        sent = [m async for m in client.query.call_args.args[0]][0]["message"]["content"]
+        texts = " ".join(b.get("text", "") for b in sent)
+        assert "U2" in texts and "U1" not in texts
+
+    @pytest.mark.asyncio
+    async def test_error_keeps_what_claude_already_did(self, mock_client_class):
+        # Сделанное до ошибки уже в сессии Claude — без этого в памяти синхронизация увидит,
+        # что сессия ушла вперёд. Вызов без результата закрывается заглушкой.
+        _, client = mock_client_class
+        client.receive_response = lambda: aiter_messages([
+            AssistantMessage(
+                content=[ToolUseBlock(id="t1", name="search", input={})],
+                model="claude", parent_tool_use_id=None, error=None,
+                usage={}, message_id="m1", stop_reason="tool_use",
+                session_id="s", uuid="u1",
+            ),
+            ResultMessage(
+                subtype="error_during_execution", duration_ms=0, duration_api_ms=0,
+                is_error=True, num_turns=1, session_id="s",
+                total_cost_usd=0.0, usage={}, result="сбой", uuid="r1",
+            ),
+        ])
+        agent = make_agent()
+        agent.memory._turns.append({"role": "user", "content": "go"})
+
+        with pytest.raises(RuntimeError, match="сбой"):
+            await agent.llm()
+
+        assert [(t["role"], t.get("_uuid"), t.get("content")) for t in agent.memory._turns[1:]] == [
+            ("assistant", "u1", None), ("tool", None, "[прервано]")]
 
     @pytest.mark.asyncio
     async def test_tool_use_becomes_tool_calls(self, mock_client_class):
@@ -800,6 +886,7 @@ class TestClientReuse:
         cls, _ = mock_client_class
 
         agent = make_agent()
+        agent.backend_impl._sync_claude_session = AsyncMock(return_value=0)  # сессии на диске нет — Claude замокан
         agent.memory._turns.append({"role": "user", "content": "first"})
         await agent.llm()
         agent.memory._turns.append({"role": "user", "content": "second"})
@@ -1017,7 +1104,7 @@ class TestClaudeRequestWhitelist:
         try:
             for text in user_texts:
                 agent.memory._turns.append({"role": "user", "content": text})
-                await agent.llm()
+                agent.memory._turns += await agent.llm()  # как цикл агента: иначе сессия разойдётся с памятью
             append = agent.backend_impl._client_append
         finally:
             await agent.close()
@@ -1152,12 +1239,11 @@ class TestClaudeStop:
             await agent.close()
 
         turns = list(agent.memory._turns)
-        # Последний assistant-turn — interrupt-маркер
+        # Последний ответ — недописанный текст Claude с его UUID: он же лежит в сессии Claude,
+        # и синхронизация следующего запроса проходит.
         assistant_turns = [t for t in turns if t.get("role") == "assistant" and isinstance(t.get("content"), str)]
-        assert assistant_turns, f"нет assistant-турнов, turns={turns}"
-        assert "прерван" in assistant_turns[-1]["content"], (
-            f"ожидаем interrupt-маркер, получили: {assistant_turns[-1]['content']!r}"
-        )
+        assert assistant_turns and assistant_turns[-1].get("_uuid"), f"turns={turns}"
+        await agent.backend_impl._sync_claude_session(agent.backend_impl._load_state()["session_id"])
 
     @pytest.mark.asyncio
     async def test_stop_during_tool_call(self):
@@ -1206,6 +1292,7 @@ class TestClaudeStop:
         assert any("прерван" in str(t.get("content", "")) for t in turns[-3:]), (
             f"ожидаем interrupt-маркер в хвосте памяти, turns={turns}"
         )
+        await agent.backend_impl._sync_claude_session(agent.backend_impl._load_state()["session_id"])
 
     @pytest.mark.asyncio
     async def test_no_phantom_done_after_interrupt(self):

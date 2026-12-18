@@ -56,6 +56,22 @@ def _require_sdk_from_requirements():
 
 _require_sdk_from_requirements()
 
+# Служебные строки jsonl, как их обрабатывает сам Claude Code при сжатии (таблица
+# типов в бандленном claude.exe): boundary-cleared стираются на границе сжатия, у
+# last-wins значима только последняя запись. Его сжатие мы блокируем (PreCompact),
+# поэтому при своей обрезке поступаем так же, иначе файл растёт бесконечно.
+_CLEARED_AT_BOUNDARY = {
+    "progress", "file-history-snapshot", "file-history-delta", "last-prompt", "continued-in",
+    "resume-head-vouch", "api-request-shape", "api-request-blob", "api-request",
+}
+_LAST_WINS = {
+    "derived-from", "summary", "custom-title", "ended-by-model", "ai-title", "tag", "relocated",
+    "agent-name", "agent-color", "agent-setting", "pr-link", "artifact-autoreact-ledger",
+    "bridge-session", "history-suppression", "attribution-snapshot", "mode", "permission-mode",
+    "isolation-latch", "session-owner", "dev-mods", "atis-latch", "tools-used", "worktree-state",
+    "cost-state", "queue-operation", "observer-ref",
+}
+
 
 # Базовый stream_id для transport.send_message — миллисекунды от запуска
 # процесса: после рестарта новые id строго больше старых (web-UI хранит
@@ -103,6 +119,7 @@ class ClaudeBackend(BaseBackend):
         self._client_cost_usd = 0.0  # total_cost_usd последнего ResultMessage живого клиента
         # Эфемерный агент: session_id живёт в памяти инстанса, на диск ничего не пишем.
         self._memory_state: dict = {}
+        self._last_sent: str | None = None  # _timestamp последнего отправленного Claude хода пользователя
 
     def __del__(self):
         # Эфемерный агент (memory_dir пуст) — на shutdown'е чистим за собой
@@ -232,163 +249,82 @@ class ClaudeBackend(BaseBackend):
         return out
 
     async def _sync_claude_session(self, session_id: str) -> int:
-        """Синкает Claude jsonl с нашей памятью. Возвращает кол-во удалённых строк.
+        """Сверяет сессию Claude с памятью и вырезает из сессии то, что слон уже сжал.
+        Возвращает число вырезанных строк.
 
-        Легитимных состояний всего два:
-          - Наша память пуста (one-shot start) — ничего не делаем.
-          - UUID-ы нашей памяти, которые есть в Claude jsonl, идут там тем же порядком
-            до конца jsonl — с точностью до перестановки внутри кластера параллельных
-            tool_result'ов (их порядок не определён, см. _canon_order). Перед ними у
-            Claude могут быть старые extras (которые мы уже выкинули) — если их >20, режем.
-
-        UUID-ы нашей памяти, которых НЕТ в Claude jsonl, считаем nested-sub-agent
-        activity (например, Claude Code Agent-tool эмитит вложенные turn'ы — мы их
-        пишем в память, а parent jsonl их не знает). Такие просто пропускаем
-        при выравнивании.
-
-        Любой другой расклад (UUID есть, но в неправильном порядке; наш UUID есть
-        в jsonl, но и в jsonl что-то лишнее перед/после него) — баг pipeline.
-        Громкий warn + notify через transport.
+        Память = CURRENT + NEW (ходы пользователя, ещё не отправленные Claude), сессия Claude =
+        COMPRESSED + CURRENT. Сравниваем то, что произвёл Claude, — ответы и результаты тулов:
+        у них в памяти UUID записей сессии. Ходы пользователя создаёт слон, их не сравниваем.
+        Не совпало — ошибка: отвечать с разошедшейся сессией нельзя.
         """
+        # Из памяти — ответы и результаты тулов.
+        turns, stubbed = [], set()
+        for t in self.agent.memory._turns:
+            if t.get("role") == "user":
+                continue
+            if t.get("role") == "tool" and not t.get("_uuid"):
+                stubbed.add(t.get("tool_call_id"))  # заглушка: вызов закрыл слон, когда ответ оборвался
+                continue
+            if not t.get("_uuid"):
+                raise RuntimeError("Сессия Claude разошлась с памятью: в памяти ответы, которых Claude не давал")
+            turns.append(t)
+        ours = [t["_uuid"] for t in turns]
+        results = {t["_uuid"] for t in turns if t.get("role") == "tool"}
+
         jsonl_path = self._claude_session_jsonl(session_id)
+        lines = []
+        if jsonl_path:
+            with open(jsonl_path, encoding="utf-8") as f:
+                lines = f.readlines()
+        entries = []
+        for line in lines:
+            try: entries.append(json.loads(line))
+            except json.JSONDecodeError: entries.append({})
 
-        our_uuids_all = [t["_uuid"] for t in self.agent.memory._turns
-                         if isinstance(t, dict) and t.get("_uuid")]
-        if not our_uuids_all:
-            return 0  # one-shot start, легитимно
+        # Из сессии — тоже ответы и результаты тулов. Остальное (запросы пользователя, размышления,
+        # отметки /stop, вложения, ошибки API, субагенты) в память по устройству не попадает.
+        theirs = []  # (номер строки, uuid)
+        for i, entry in enumerate(entries):
+            if entry.get("type") not in ("user", "assistant") or not entry.get("uuid") \
+                    or entry.get("isSidechain") or entry.get("isMeta"):
+                continue
+            content = (entry.get("message") or {}).get("content")
+            blocks = content if isinstance(content, list) else []
+            if entry["type"] == "assistant" and all(b.get("type") in ("thinking", "redacted_thinking") for b in blocks):
+                continue
+            if entry["type"] == "user":
+                # Результат вызова, который слон закрыл заглушкой, в памяти — заглушка без UUID.
+                if not any(b.get("type") == "tool_result" and b.get("tool_use_id") not in stubbed for b in blocks):
+                    continue
+                results.add(entry["uuid"])
+            theirs.append((i, entry["uuid"]))
 
-        if not jsonl_path:
-            await self._notify_desync(
-                f"в памяти {len(our_uuids_all)} турнов с UUID, но Claude jsonl отсутствует",
-            )
+        start = len(theirs) - len(ours)  # с этой записи в сессии начинается CURRENT
+        if start < 0:
+            raise RuntimeError("Сессия Claude разошлась с памятью: в памяти ответов больше, чем в сессии")
+        if not ours and theirs:
+            raise RuntimeError("Сессия Claude разошлась с памятью: в памяти нет ни одного ответа Claude, а в сессии есть")
+        if self._canon_order([u for _, u in theirs[start:]], results) != self._canon_order(ours, results):
+            raise RuntimeError("Сессия Claude разошлась с памятью: ответы в памяти не совпадают с концом сессии")
+        if start == 0:
             return 0
 
-        with open(jsonl_path, encoding="utf-8") as f:
-            lines = f.readlines()
-
-        # Все uuid-bearing entries из jsonl в порядке файла, любого type
-        # (user/assistant/system/...). /context-команда и подобное приходит как
-        # type="system" с uuid — раньше мы их фильтровали и получали false-positive.
-        #
-        # Порядок — строго файловый, без сортировки по timestamp. У tool_result
-        # timestamp — это время ЗАВЕРШЕНИЯ: долгий тул (sandbox_exec с таймаутом
-        # 120с) рядом с мгновенным фейлом получает timestamp на минуты позже, хотя
-        # запрошен раньше — сортировка по нему переставила бы пару относительно
-        # памяти и дала ложный desync. Сам порядок параллельных tool_result'ов не
-        # определён: claude и стримит, и флашит их в файл в произвольном порядке.
-        # Поэтому ниже сравниваем кластеры результатов как множество (_canon_order),
-        # а не как последовательность.
-        claude_seq: list[tuple[int, str]] = []  # (line_idx, uuid)
-        claude_result_uuids: set[str] = set()
-        for i, line in enumerate(lines):
-            try: entry = json.loads(line)
-            except json.JSONDecodeError: continue
-            uid = entry.get("uuid")
-            if not uid: continue
-            claude_seq.append((i, uid))
-            if entry.get("type") == "user":
-                content = (entry.get("message") or {}).get("content")
-                if isinstance(content, list) and any(
-                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content
-                ):
-                    claude_result_uuids.add(uid)
-
-        claude_uuids_set = {u for _, u in claude_seq}
-        our_uuids_set = set(our_uuids_all)
-        # UUID-ы tool_result'ов — порядок внутри их кластера не значим. Берём с обеих
-        # сторон (role=="tool" в памяти, блок tool_result в jsonl); классификации
-        # совпадают, объединение — на случай если одна сторона чего-то не распознала.
-        result_uuids = claude_result_uuids | {
-            t["_uuid"] for t in self.agent.memory._turns
-            if isinstance(t, dict) and t.get("role") == "tool" and t.get("_uuid")
-        }
-
-        # Сводим обе стороны к пересечению UUID-ов:
-        #   our_synced   — UUID-ы нашей памяти, известные Claude (в нашем порядке).
-        #   claude_synced_seq — entries Claude'a, известные нашей памяти (в порядке jsonl).
-        # Они должны быть равны как списки. Лишние entries Claude'а, которых у нас
-        # нет с UUID (реальные user-сообщения, system-entries которые мы не пишем),
-        # как и наши UUID-ы которых нет у Claude (nested sub-agent activity), просто
-        # выпадают из выравнивания.
-        our_synced = [u for u in our_uuids_all if u in claude_uuids_set]
-        claude_synced_seq = [(idx, u) for idx, u in claude_seq if u in our_uuids_set]
-        claude_synced = [u for _, u in claude_synced_seq]
-        nested_count = len(our_uuids_all) - len(our_synced)
-
-        if not our_synced:
-            await self._notify_desync(
-                f"ни один из {len(our_uuids_all)} UUID нашей памяти не найден "
-                f"в Claude jsonl ({len(claude_seq)} uuid-entries)",
-            )
-            return 0
-
-        # Канонизируем порядок внутри кластеров tool_result'ов (см. _canon_order),
-        # чтобы их недетерминированная перестановка не считалась рассинхроном.
-        our_canon = self._canon_order(our_synced, result_uuids)
-        claude_canon = self._canon_order(claude_synced, result_uuids)
-        for i in range(min(len(our_canon), len(claude_canon))):
-            if our_canon[i] != claude_canon[i]:
-                await self._notify_desync(
-                    f"расхождение UUID на synced-позиции {i}: "
-                    f"наш={our_canon[i][:8]}, claude={claude_canon[i][:8]}",
-                )
-                return 0
-
-        if len(our_synced) != len(claude_synced):
-            # При совпавшем prefix лишние с одной стороны = одна из «сторона ушла вперёд».
-            ahead = "мы" if len(our_synced) > len(claude_synced) else "Claude"
-            diff = abs(len(our_synced) - len(claude_synced))
-            await self._notify_desync(
-                f"{ahead} {('ушли' if ahead == 'мы' else 'ушёл')} вперёд на {diff} synced-турнов",
-            )
-            return 0
-
-        # Норма: our_synced == claude_synced. Режем старые extras Claude-jsonl
-        # ПЕРЕД первым общим UUID — это турны, которые мы давно выкинули из памяти.
-        # claude_synced_seq в файловом порядке, так что первый общий UUID — [0].
-        first_match_line = claude_synced_seq[0][0]
-        # Считаем uuid-bearing entries до first_match_line, чьи UUID-ы НЕ в нашей
-        # памяти (значит реально устаревшие, а не текущие user-сообщения посередине).
-        pre_count = sum(
-            1 for idx, u in claude_seq
-            if idx < first_match_line and u not in our_uuids_set
-        )
-        if pre_count <= 20:
-            return 0
-
-        new_lines = []
-        for line_idx, line in enumerate(lines):
-            try: entry = json.loads(line)
-            except json.JSONDecodeError:
-                new_lines.append(line); continue
-            uid = entry.get("uuid")
-            # No-uuid строки (queue-op/last-prompt) и строки чьи UUID в нашей памяти
-            # — оставляем всегда. Чужие UUID до first_match_line — режем (это старое,
-            # что мы выкинули). Чужие UUID после — оставляем (реальные user-сообщения).
-            if uid is None or uid in our_uuids_set or line_idx >= first_match_line:
-                new_lines.append(line)
-
+        # COMPRESSED — до последнего ответа или результата тула перед CURRENT; запрос пользователя,
+        # с которого начинается CURRENT, остаётся. Служебные строки без UUID режем по правилам сжатия
+        # самого Claude Code (см. _CLEARED_AT_BOUNDARY и _LAST_WINS), незнакомые оставляем.
+        cut = theirs[start - 1][0] + 1
+        last_of_type = {e.get("type"): i for i, e in enumerate(entries)}
+        kept = []
+        for i, (line, entry) in enumerate(zip(lines, entries)):
+            kind = entry.get("type")
+            if i < cut and (entry.get("uuid") or kind in _CLEARED_AT_BOUNDARY
+                            or kind in _LAST_WINS and last_of_type[kind] > i):
+                continue
+            kept.append(line)
         with open(jsonl_path, "w", encoding="utf-8") as f:
-            f.writelines(new_lines)
-        pruned = len(lines) - len(new_lines)
-        log.info(
-            "[claude_agent] sync: pruned %d → %d lines from %s (nested=%d)",
-            len(lines), len(new_lines), session_id, nested_count,
-        )
-        return pruned
-
-    async def _notify_desync(self, reason: str):
-        msg = (
-            f"Claude session разошёлся с памятью: {reason}.\n"
-            "Скорее всего сломан memory-pipeline (мутация турнов / обход PreCompact / "
-            "crash при стриме). Состояние Claude может быть неконсистентным."
-        )
-        log.warning("[claude_agent] DESYNC: %s", reason)
-        # Эфемерный агент (нет agent_dir) — transport мог быть заглушкой и сообщение
-        # уйдёт в никуда. Не дадим тихо продолжать с поломанным состоянием — бросаем.
-        if not self.agent.memory.memory_dir:
-            raise RuntimeError(f"⚠️ {msg}")
-        await self.agent.transport.send_memory_info(f"⚠️ {msg}")
+            f.writelines(kept)
+        log.info("[claude_agent] sync: pruned %d → %d lines from %s", len(lines), len(kept), session_id)
+        return len(lines) - len(kept)
 
     @property
     def _state_file(self) -> str | None:
@@ -470,7 +406,7 @@ class ClaudeBackend(BaseBackend):
         # Если у claude'а в jsonl есть старые turn'ы которых уже нет в нашей
         # памяти — вычищаем (наша компрессия должна резать клода тоже, иначе
         # его собственный autocompact пробьётся и стирает почти всё).
-        pruned = await self._sync_claude_session(session_id) if state.get("created") else 0
+        pruned = await self._sync_claude_session(session_id)
         if pruned:
             if self._client:
                 with suppress(Exception, asyncio.CancelledError):
@@ -632,15 +568,17 @@ class ClaudeBackend(BaseBackend):
         pending = []
         contents = await agent.memory.get_contents()
         for t in reversed(contents):
-            if not isinstance(t, dict) or t.get("role") != "user": break
+            # Ответа на отправленный ход могло не быть (/stop до первого слова) — его Claude уже получил.
+            if not isinstance(t, dict) or t.get("role") != "user" or \
+                    self._last_sent and t.get("_timestamp", "") <= self._last_sent: break
             pending.insert(0, t)
-        pending = self.agent.strip_contents_private(pending)
 
         if not pending:
             raise RuntimeError("ClaudeBackend.llm(): нет user-турнов в хвосте памяти — нечего слать")
 
         log.info("[claude_agent] query: %r (%d pending turns)", user_text[:80], len(pending))
-        await self._client.query(self._build_user_query(pending), session_id=session_id)
+        await self._client.query(self._build_user_query(self.agent.strip_contents_private(pending)), session_id=session_id)
+        self._last_sent = pending[-1].get("_timestamp")
 
         # Стримим. StreamEvent → UI. AssistantMessage / UserMessage — собираем
         # turn'ы в list. agent.loop запишет всё в memory и решит по tool_calls
@@ -809,6 +747,10 @@ class ClaudeBackend(BaseBackend):
                 async for _msg in self._client.receive_response():
                     if isinstance(_msg, ResultMessage):
                         cancelled_result = _msg
+                    # Недописанный ответ Claude сохраняет в своей сессии — сохраняем и в память.
+                    if isinstance(_msg, AssistantMessage) and _msg.parent_tool_use_id is None:
+                        turns.extend({"role": "assistant", "content": b.text, "_uuid": _msg.uuid}
+                                     for b in _msg.content if isinstance(b, TextBlock))
             with suppress(Exception, asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(_drain(), timeout=10.0)
             if cancelled_result is not None:
@@ -816,21 +758,26 @@ class ClaudeBackend(BaseBackend):
                 await agent.transport.send_message(
                     f"⚠️ Прервано ({cancelled_result.num_turns} turns, {cost})",
                 )
-            # Pair any dangling tool_calls with synthetic results — иначе
-            # turns несбалансированы: assistant.tool_calls без matching
-            # role=tool ломает компрессию и openai-style вызовы.
-            seen = {t.get("tool_call_id") for t in turns if t.get("role") == "tool"}
-            for t in list(turns):
-                for tc in t.get("tool_calls") or ():
-                    if tc["id"] not in seen:
-                        turns.append({
-                            "role": "tool",
-                            "tool_call_id": tc["id"],
-                            "name": tc["function"]["name"],
-                            "content": "[прервано пользователем]",
-                        })
-                        seen.add(tc["id"])
-            turns.append({"role": "assistant", "content": "[ответ прерван пользователем]"})
+            self._close_dangling_calls(turns)
             return turns
+        except Exception:
+            # Что Claude успел сделать до ошибки, уже в его сессии. Без этих ходов в памяти
+            # синхронизация увидит сессию, ушедшую вперёд.
+            self._close_dangling_calls(turns)
+            if turns:
+                await agent.memory.add_turn(*turns)
+            raise
 
         return turns
+
+    @staticmethod
+    def _close_dangling_calls(turns: list):
+        """Вызовы тулов без результата закрываем заглушкой — иначе turns несбалансированы:
+        assistant.tool_calls без role=tool ломает компрессию и openai-style вызовы."""
+        seen = {t.get("tool_call_id") for t in turns if t.get("role") == "tool"}
+        for t in list(turns):
+            for tc in t.get("tool_calls") or ():
+                if tc["id"] not in seen:
+                    turns.append({"role": "tool", "tool_call_id": tc["id"], "name": tc["function"]["name"],
+                                  "content": "[прервано]"})
+                    seen.add(tc["id"])
