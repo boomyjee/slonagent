@@ -144,7 +144,7 @@ class FactProvider(BaseProvider):
 
     # ── Consolidate (retain pipeline) ────────────────────────────────────────────
 
-    async def _consolidate(self, pending: list, cutoff: str = "") -> None:
+    async def _consolidate(self, pending: list, cutoff: str = "", done=lambda: None) -> None:
         """
         Конвертирует накопленные ходы в RetainItem и запускает retain pipeline.
         Pending группируется по треду — чтобы чанкер видел когерентный разговор,
@@ -159,10 +159,13 @@ class FactProvider(BaseProvider):
         for thread_pending in by_thread.values():
             items.extend(self._build_retain_items(thread_pending))
 
-        if not items:  return
+        if not items:
+            done()
+            return
 
         threads = ", ".join(tid or "default" for tid in by_thread.keys())
         async def on_done(summary: str):
+            done()
             annotated = f"Сохранил факты в долгосрочную память [треды: {threads}]\n{summary}"
             self.agent.call_before_next_message(
                 self.agent.transport.send_memory_info(annotated)

@@ -1,4 +1,5 @@
-import asyncio, os, shutil
+import asyncio, os, shutil, time
+from pathlib import Path
 from agent import Skill
 from src.memory.memory import load_turns_json, save_turns_json, Memory
 
@@ -51,11 +52,15 @@ class BaseProvider(Skill):
                 # попали под зачистку — они в Memory есть, в snapshot нет.
                 cutoff = self._pending[-1].get("_timestamp", "")
                 snapshot = [t for t in self._pending if not t.get("_anonymous")]
-                self._pending.clear()
                 md = self.agent.memory.memory_dir
+                # Пачка лежит в PROCESSING-файле, пока провайдер не отчитается об успехе (done):
+                # неудачная или прерванная консолидация оставляет её на диске.
+                processing = Path(md) / f"PROCESSING_{type(self).__name__.lower()}_{time.time_ns()}.json"
+                save_turns_json(str(processing), snapshot)
+                self._pending.clear()
                 async with self.cls._locks.setdefault(md, asyncio.Lock()):
-                    await self._consolidate(snapshot, cutoff=cutoff)
+                    await self._consolidate(snapshot, cutoff=cutoff, done=lambda: processing.unlink(missing_ok=True))
             save_turns_json(self._pending_file, self._pending)
 
-    async def _consolidate(self, pending, cutoff: str = ""):
+    async def _consolidate(self, pending, cutoff: str = "", done=lambda: None):
         pass

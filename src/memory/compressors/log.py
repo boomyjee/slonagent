@@ -804,11 +804,12 @@ class LogCompressor(BaseProvider):
         while kept and kept[0].get("role") == "tool": kept.pop(0)
         return kept
 
-    async def _consolidate(self, turns: list, cutoff: str = "") -> None:
+    async def _consolidate(self, turns: list, cutoff: str = "", done=lambda: None) -> None:
         async def run():
             async with self._observe_locks.setdefault(self.agent.memory.memory_dir, asyncio.Lock()):
                 try:
                     await self._observe(turns)
+                    done()
                 except Exception as e:
                     log.warning("[LogCompressor] consolidate failed: %s", e, exc_info=True)
                     self._memo_lines = []

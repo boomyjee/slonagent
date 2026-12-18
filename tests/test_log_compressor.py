@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -27,6 +28,7 @@ from src.memory.compressors.log import (
 )
 from agent import Skill
 from src.memory.providers.base import BaseProvider
+from src.memory.memory import load_turns_json
 
 
 class PassthroughCompressor(BaseProvider):
@@ -362,6 +364,26 @@ class TestLogCompressorConsolidate:
         assert "_observed" not in turn
         c._run_observer.assert_not_awaited()
         c.agent.transport.send_memory_info.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_batch_stays_on_disk_and_a_successful_one_is_removed(self, tmp_path, monkeypatch):
+        c = self._make_compressor(tmp_path)
+        await c.start()
+        monkeypatch.setattr(c.agent.transport, "send_memory_info", AsyncMock())
+
+        def processing():
+            return [load_turns_json(str(p)) for p in sorted(Path(c.agent.memory.memory_dir).glob("PROCESSING_*.json"))]
+
+        monkeypatch.setattr(c, "_run_observer", AsyncMock(side_effect=RuntimeError("сбой")))
+        failed = make_turns(2)
+        for turn in failed:
+            await wait_for_observation(c.add_turn(turn))
+        assert processing() == [failed]
+
+        monkeypatch.setattr(c, "_run_observer", AsyncMock(return_value="наблюдение"))
+        for turn in make_turns(2):
+            await wait_for_observation(c.add_turn(turn))
+        assert processing() == [failed]
 
     @pytest.mark.asyncio
     async def test_failed_log_replace_keeps_previous_log_and_notifies(self, tmp_path, monkeypatch):
