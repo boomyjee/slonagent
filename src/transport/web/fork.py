@@ -359,7 +359,15 @@ class WebFork:
             lines = self._read_tail(path, _HISTORY_LIMIT - 1)
             lines.append(json.dumps(event, ensure_ascii=False).encode("utf-8"))
             tmp.write_bytes(b"\n".join(lines) + b"\n")
-            tmp.replace(path)
+            for attempt in range(5):
+                try:
+                    tmp.replace(path)
+                    break
+                except PermissionError:
+                    # На Windows replace падает, пока файл открыт на чтение (его читает _gc_uploads в соседнем потоке).
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
         except Exception as e:
             log.warning("[fork] persist %s failed: %s", path, e, exc_info=True)
             tmp.unlink(missing_ok=True)
