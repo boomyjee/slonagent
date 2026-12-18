@@ -232,6 +232,7 @@ class Agent:
         self.transcription_whisper_language = transcription_whisper_language
         self._message_queue: asyncio.Queue = asyncio.Queue()
         self._stop_event = asyncio.Event()
+        self._loop_task: asyncio.Task | None = None
         self._restrictions_file = os.path.join(memory_dir, ".restrictions.json") if memory_dir else None
         self._restrictions: dict = self._load_restrictions()
         self.thread_ensure(self.thread_id)
@@ -322,6 +323,8 @@ class Agent:
         self._stop_event.set()
 
     async def close(self):
+        if self._loop_task and self._loop_task is not asyncio.current_task():
+            self._loop_task.cancel()
         await self.transport.close()
         await self.backend_impl.close()
         Agent._instances.pop((self.id, self.thread_id), None)
@@ -407,7 +410,7 @@ class Agent:
         for skill in self.skills:
             await skill.start()
         if run_loop:
-            asyncio.create_task(self.loop())
+            self._loop_task = asyncio.create_task(self.loop())
 
     @property
     def transcription_client(self):

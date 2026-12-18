@@ -2,6 +2,7 @@
 Тесты thread-функциональности: Agent.thread_name/rename, auto-регистрация в start,
 MultiTransport fan-out, WebTransport/WebFork шаринг и роутинг.
 """
+import asyncio
 import json
 import os
 import sys
@@ -545,3 +546,27 @@ class TestEchoBackend:
         assert message[-1][2] is True
         # Stream IDs для thinking и message — разные
         assert thinking[0][1] != message[0][1]
+
+
+@pytest.mark.asyncio
+async def test_closing_an_agent_stops_its_answer_in_progress():
+    # Удалённый посреди ответа тред не должен доотвечать: кодекс, например, принял бы закрытый
+    # сокет за сбой и переподключился.
+    agent = Agent(id="close-test", model_name="echo", backend="echo")
+    answering, finished = asyncio.Event(), []
+
+    async def llm(**kwargs):
+        answering.set()
+        await asyncio.sleep(30)
+        finished.append(True)
+        return {"role": "assistant", "content": "поздно"}
+
+    agent.backend_impl.llm = llm
+    await agent.start()
+    await agent.process_message([{"type": "text", "text": "привет"}])
+    await asyncio.wait_for(answering.wait(), timeout=5)
+
+    await agent.close()
+    await asyncio.wait({agent._loop_task}, timeout=5)
+
+    assert agent._loop_task.done() and not finished
