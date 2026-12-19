@@ -77,6 +77,7 @@ class DashboardSkill(Skill):
             "/~<абсолютный путь> — файл, например /~/workspace/index.html. "
             ".py выполняется как CGI: request.{method,path,query,headers,cookies,body}, "
             "header(name, value) для заголовков ответа, print() для тела.\n"
+            "/~/workspace/.public/… открыт всем без пароля — клади туда только то, что можно показать всем.\n"
             "/web-hook — POST придёт тебе сообщением.\n"
             "/sandbox/PORT/ — прокси HTTP(S) и WebSocket к 127.0.0.1:PORT в контейнере."
         )
@@ -137,7 +138,7 @@ class DashboardFork(WebFork):
         # Все методы — для CGI (.py) скриптов могут понадобиться POST/PUT/etc.
         # Не-.py файлы вне GET отвечают 405 внутри хендлера.
         for m in ("get", "post", "put", "patch", "delete", "options", "head"):
-            self.register_route(m, "/~/{filepath:path}", self._serve_sandbox_fs)
+            self.register_route(m, "/~/{filepath:path}", self._serve_sandbox_fs, public=self._is_public)
         self.register_route("post", "/web-hook", self._web_hook)
         self.register_route("get", "/api/origins", self._origins)
         self.register_route("get", "/api/context", self._context)
@@ -156,6 +157,14 @@ class DashboardFork(WebFork):
         for m in ("get", "post", "put", "patch", "delete", "options", "head"):
             self.register_route(m, "/sandbox/{port:int}/{filepath:path}", self._proxy.handle_http)
         super().register_routes()
+
+    def _is_public(self, path_params: dict) -> bool:
+        """Путь /~/… открыт без пароля, если и после `..` и симлинков он внутри /workspace/.public."""
+        sandbox = self.ref_agent.sandbox
+        if not sandbox:
+            return False
+        host_path = sandbox.resolve_path("/" + path_params["filepath"].rstrip("/"))
+        return host_path is not None and self.safe_path(sandbox.resolve_path("/workspace/.public"), host_path) is not None
 
     async def _serve_sandbox_fs(self, filepath: str, request: Request):
         sandbox = self.ref_agent.sandbox

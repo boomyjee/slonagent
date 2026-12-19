@@ -24,6 +24,11 @@ class _Sandbox:
     def __init__(self, workspace_dir: str):
         self.workspace_dir = workspace_dir
 
+    def resolve_path(self, container_path: str):
+        if container_path == "/workspace" or container_path.startswith("/workspace/"):
+            return os.path.realpath(os.path.join(self.workspace_dir, container_path[len("/workspace/"):]))
+        return None
+
     def resolve_host_path(self, host_path: str):
         # Простой стаб: всё под workspace_dir → /workspace/...
         rp = os.path.realpath(host_path)
@@ -206,3 +211,43 @@ def test_watcher_cleanup_on_disconnect(transport, client, workspace):
     # Allow the on_ws_close hook to run.
     time.sleep(0.3)
     assert workspace not in pool._watchers
+
+
+# ─── /workspace/.public — без пароля ──────────────────────────────────────────
+
+
+@pytest.fixture
+def anonymous(workspace):
+    """Настоящий сервер с проверкой пароля, клиент без куки."""
+    WebTransportServer._app = None
+    WebTransport._forks.clear()
+
+    async def start():
+        # uvicorn планируется на этот loop и не успевает стартовать: нам нужно только приложение.
+        WebTransportServer.start({"port": 0, "password_hash": "test"})
+    asyncio.run(start())
+
+    t = DashboardTransport()
+    t.set_agent(_Agent(workspace))
+    os.makedirs(os.path.join(workspace, ".public", "site"))
+    yield TestClient(WebTransportServer._app, base_url="http://localhost")
+    t.cleanup()
+    WebTransportServer._app = None
+
+
+def test_public_folder_is_open_without_password(anonymous, workspace):
+    with open(os.path.join(workspace, ".public", "kadr.txt"), "w", encoding="utf-8") as f:
+        f.write("всем")
+    with open(os.path.join(workspace, ".public", "site", "index.html"), "w") as f:
+        f.write("<h1>site</h1>")
+
+    assert anonymous.get("/test/dashboard/~/workspace/.public/kadr.txt").text == "всем"
+    assert "site" in anonymous.get("/test/dashboard/~/workspace/.public/site/").text
+
+
+def test_rest_of_workspace_still_needs_password(anonymous, workspace):
+    with open(os.path.join(workspace, "secret.txt"), "w", encoding="utf-8") as f:
+        f.write("нет")
+
+    assert anonymous.get("/test/dashboard/~/workspace/secret.txt").status_code == 401
+    assert anonymous.get("/test/dashboard/~/workspace/.public/%2e%2e/secret.txt").status_code == 401

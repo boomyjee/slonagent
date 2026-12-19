@@ -70,12 +70,14 @@ class WebTransportServer:
 
     @classmethod
     def register_route(cls, method: str, url: str, handler, auth: bool = True,
-                       asset_route: bool = False):
+                       asset_route: bool = False, public=None):
+        """public — функция path_params → bool: открыт ли этот запрос без пароля."""
         if method == "websocket" and auth:
             handler = cls._with_ws_auth(handler)
         getattr(cls._app, method)(url)(handler)
         route = cls._app.router.routes[-1]
-        route._asset_route = asset_route  # см. _is_asset_request
+        route._asset_route = asset_route  # см. _is_public_request
+        route._public = public
         return route
 
     @classmethod
@@ -84,16 +86,21 @@ class WebTransportServer:
         except ValueError: pass
 
     @classmethod
-    def _is_asset_request(cls, request) -> bool:
-        """Публичный credential-free статик-ассет: путь с asset-расширением И
-        обслуживающий его роут объявил asset_route=True. Так исключение остаётся
-        на статик-роутах WebFork (_static/_manifest) и не распространяется на
-        data-роуты (dashboard /~/*.json, /sandbox/*.js, /uploads/*.png)."""
-        if not request.url.path.endswith((".js", ".json", ".svg", ".png", ".ico")):
-            return False
+    def _is_public_request(cls, request) -> bool:
+        """Открыт ли запрос без пароля — решает обслуживающий его роут:
+        - credential-free статик-ассет: путь с asset-расширением И роут объявил
+          asset_route=True. Так исключение остаётся на статик-роутах WebFork
+          (_static/_manifest) и не распространяется на data-роуты
+          (dashboard /~/*.json, /sandbox/*.js, /uploads/*.png);
+        - путь, который открыла функция роута public(path_params)."""
         for route in cls._app.router.routes:
-            if route.matches(request.scope)[0] == Match.FULL:
-                return getattr(route, "_asset_route", False)
+            match, child_scope = route.matches(request.scope)
+            if match == Match.FULL:
+                if getattr(route, "_asset_route", False) and \
+                        request.url.path.endswith((".js", ".json", ".svg", ".png", ".ico")):
+                    return True
+                public = getattr(route, "_public", None)
+                return bool(public and public(child_scope["path_params"]))
         return False
 
     @classmethod
@@ -224,7 +231,6 @@ class WebTransportServer:
                                 log.exception("[lazy-spawn] failed for %s", agent_id)
                 await app(scope, receive, send)
             return lazy_spawn
-        cls._app.add_middleware(_lazy_spawn)
         cls._app.add_middleware(_media_ranges)
 
         @cls._app.middleware("http")
@@ -241,7 +247,7 @@ class WebTransportServer:
             # bookmarklet break. Scoped to routes that opt in (asset_route=True);
             # data routes stay gated. The bare entry path has no asset extension,
             # so it still 401s and triggers the Basic-auth prompt.
-            if cls._is_asset_request(request):
+            if cls._is_public_request(request):
                 return await call_next(request)
             # Cookie from a previous successful auth.
             if cls._ct_eq(request.cookies.get("auth"), cls._password_hash):
@@ -272,6 +278,8 @@ class WebTransportServer:
                 except Exception:
                     pass
             return _401
+
+        cls._app.add_middleware(_lazy_spawn)
 
         @cls._app.get("/")
         async def root():

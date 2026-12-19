@@ -80,10 +80,10 @@ class WebFork:
         if self.mount:
             self.register_routes()
 
-    def register_route(self, method, path, handler, auth: bool = True, asset_route: bool = False):
+    def register_route(self, method, path, handler, auth: bool = True, asset_route: bool = False,public=None):
         url = f"/{self.ref_agent.id}{self.prefix}{path}"
         self._routes.append(WebTransportServer.register_route(
-            method, url, handler, auth=auth, asset_route=asset_route))
+            method, url, handler, auth=auth, asset_route=asset_route, public=public))
 
     def register_json_route(self, method, path, handler):
         """Register a handler with contract (query, body, path_params) -> dict|list."""
