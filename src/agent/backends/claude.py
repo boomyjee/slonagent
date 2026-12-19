@@ -34,6 +34,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
 )
 
+from src.agent.skill import Skill, bypass
 from src.agent.backends.base import BaseBackend
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,27 @@ def _next_stream_id() -> int:
     return _STREAM_ID_BASE + _stream_id_counter
 
 
+class SessionDiverged(RuntimeError):
+    """Сессия Claude не совпадает с памятью — отвечать из неё нельзя, нужен /repair."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"Сессия Claude разошлась с памятью: {reason}. Починить — /repair")
+
+
+class ClaudeAgentSkill(Skill):
+    @bypass("repair", "Если сессия Claude разошлась с памятью — начать её заново и очистить текущую память треда",
+            standalone=True)
+    def repair_command(self, args: str) -> str:
+        # Выполняем, когда агент свободен, — не посреди ответа.
+        async def repair():
+            repaired = await self.agent.backend_impl.repair()
+            await self.agent.transport.send_message(
+                "🔧 Сессия Claude начата заново, текущая память треда очищена." if repaired
+                else "Сессия Claude совпадает с памятью — чинить нечего.")
+        self.agent.call_before_next_message(repair())
+        return ""
+
+
 class ClaudeBackend(BaseBackend):
     def __init__(self, agent, sdk_options: dict | None = None):
         """sdk_options — словарь, который переопределяет/добавляет ключи
@@ -102,6 +124,9 @@ class ClaudeBackend(BaseBackend):
         """
         super().__init__(agent)
         self._sdk_options = sdk_options or {}
+        skill = ClaudeAgentSkill()
+        skill.register(agent)
+        agent.skills.insert(0, skill)
         # cwd живёт под memory_dir (там же claude-сессии и LOG.md). Для
         # эфемерного агента (memory_dir пустой) явно берём process cwd —
         # это то же что claude CLI использовал бы по умолчанию, но раз
@@ -266,7 +291,7 @@ class ClaudeBackend(BaseBackend):
                 stubbed.add(t.get("tool_call_id"))  # заглушка: вызов закрыл слон, когда ответ оборвался
                 continue
             if not t.get("_uuid"):
-                raise RuntimeError("Сессия Claude разошлась с памятью: в памяти ответы, которых Claude не давал")
+                raise SessionDiverged("в памяти ответы, которых Claude не давал")
             turns.append(t)
         ours = [t["_uuid"] for t in turns]
         results = {t["_uuid"] for t in turns if t.get("role") == "tool"}
@@ -301,11 +326,11 @@ class ClaudeBackend(BaseBackend):
 
         start = len(theirs) - len(ours)  # с этой записи в сессии начинается CURRENT
         if start < 0:
-            raise RuntimeError("Сессия Claude разошлась с памятью: в памяти ответов больше, чем в сессии")
+            raise SessionDiverged("в памяти ответов больше, чем в сессии")
         if not ours and theirs:
-            raise RuntimeError("Сессия Claude разошлась с памятью: в памяти нет ни одного ответа Claude, а в сессии есть")
+            raise SessionDiverged("в памяти нет ни одного ответа Claude, а в сессии есть")
         if self._canon_order([u for _, u in theirs[start:]], results) != self._canon_order(ours, results):
-            raise RuntimeError("Сессия Claude разошлась с памятью: ответы в памяти не совпадают с концом сессии")
+            raise SessionDiverged("ответы в памяти не совпадают с концом сессии")
         if start == 0:
             return 0
 
@@ -381,6 +406,20 @@ class ClaudeBackend(BaseBackend):
             "message": {"role": "user", "content": blocks},
             "parent_tool_use_id": None,
         }
+
+    async def repair(self) -> bool:
+        """Если сессия Claude разошлась с памятью — следующий запрос начнёт новую, а текущая память
+        треда очищается. Возвращает, понадобилось ли."""
+        try:
+            await self._sync_claude_session(self._load_state().get("session_id", ""))
+            return False
+        except SessionDiverged:
+            pass
+        await self.close()
+        self._save_state({})
+        self._last_sent = None
+        self.agent.memory.clear()
+        return True
 
     async def close(self):
         # SDK на disconnect утекает CancelledError из своего anyio cancel_scope —

@@ -261,6 +261,38 @@ class TestSyncDesync:
                         _ask("U"), _say("A"), {"type": "mode", "mode": "new"}]
 
 
+async def _repair(agent):
+    await agent.process_message([{"type": "text", "text": "/repair"}])
+    await agent.next_message(wait_for_message=False)  # отложенный /repair выполняется, когда агент свободен
+
+
+@pytest.mark.asyncio
+async def test_repair_starts_a_new_session_with_empty_memory_when_diverged():
+    agent = make_agent()
+    backend = agent.backend_impl
+    backend._save_state({"session_id": "sess-diverged", "created": True})
+    agent.memory._turns[:] = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "чужой"}]
+
+    await _repair(agent)
+
+    assert agent.memory._turns == [] and backend._load_state() == {}
+    assert await backend._sync_claude_session("sess-new") == 0
+    agent.transport.send_message.assert_awaited_with("🔧 Сессия Claude начата заново, текущая память треда очищена.")
+
+
+@pytest.mark.asyncio
+async def test_repair_leaves_a_matching_session_alone():
+    agent = make_agent()
+    backend = agent.backend_impl
+    backend._save_state({"session_id": "sess-ok", "created": True})
+    agent.memory._turns[:] = [{"role": "user", "content": "q"}]
+
+    await _repair(agent)
+
+    assert agent.memory._turns == [{"role": "user", "content": "q"}] and backend._load_state()["session_id"] == "sess-ok"
+    agent.transport.send_message.assert_awaited_with("Сессия Claude совпадает с памятью — чинить нечего.")
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Ephemeral session cleanup
 # ═══════════════════════════════════════════════════════════════════════════════
