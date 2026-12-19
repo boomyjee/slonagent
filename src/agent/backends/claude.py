@@ -410,6 +410,7 @@ class ClaudeBackend(BaseBackend):
     async def repair(self) -> bool:
         """Если сессия Claude разошлась с памятью — следующий запрос начнёт новую, а текущая память
         треда очищается. Возвращает, понадобилось ли."""
+        await self.agent.memory.get_contents()  # сверяем сжатую память, как перед запросом
         try:
             await self._sync_claude_session(self._load_state().get("session_id", ""))
             return False
@@ -442,9 +443,10 @@ class ClaudeBackend(BaseBackend):
         state = self._load_state()
         session_id = state.get("session_id") or str(uuid.uuid4())
 
-        # Если у claude'а в jsonl есть старые turn'ы которых уже нет в нашей
-        # памяти — вычищаем (наша компрессия должна резать клода тоже, иначе
-        # его собственный autocompact пробьётся и стирает почти всё).
+        # Сначала сжатие памяти: сверяем с Claude то, что реально уйдёт в этот запрос.
+        # Сжатое слоном вычищаем и из сессии Claude: запрос к модели он собирает из своей
+        # сессии и иначе слал бы всю историю, пока не упрётся в лимит контекста.
+        contents = await agent.memory.get_contents()
         pruned = await self._sync_claude_session(session_id)
         if pruned:
             if self._client:
@@ -605,7 +607,6 @@ class ClaudeBackend(BaseBackend):
             log.info("[claude_agent] reusing live claude")
 
         pending = []
-        contents = await agent.memory.get_contents()
         for t in reversed(contents):
             # Ответа на отправленный ход могло не быть (/stop до первого слова) — его Claude уже получил.
             if not isinstance(t, dict) or t.get("role") != "user" or \
