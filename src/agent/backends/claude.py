@@ -5,6 +5,7 @@
 turn'ом (как клод хранит в своей сессионной jsonl).
 """
 import asyncio
+import base64
 import difflib
 import hashlib
 import json
@@ -37,6 +38,7 @@ from claude_agent_sdk import (
 
 from src.agent.skill import Skill, bypass
 from src.agent.backends.base import BaseBackend
+from src.memory.memory import image_size
 
 log = logging.getLogger(__name__)
 
@@ -687,6 +689,9 @@ class ClaudeBackend(BaseBackend):
         turn_models: list[str] = []  # модели основного потока в этом ходе, по порядку
         block_type = None
         turns: list[dict] = []
+        # Первый ход из текущего message (ответ Messages API: message_start … message_delta). Его блоки
+        # у нас — отдельные ходы, мысли message стоят перед первым, а их размер приходит в message_delta.
+        message_first_turn = None
 
         try:
             async for message in messages():
@@ -721,6 +726,12 @@ class ClaudeBackend(BaseBackend):
                                 await agent.transport.send_thinking(thinking_buf, stream_id=thinking_stream_id, final=True)
                             thinking_stream_id = None
                         block_type = None
+                    elif etype == "message_start":
+                        message_first_turn = None
+                    elif etype == "message_delta" and message.parent_tool_use_id is None:
+                        thinking = ((event.get("usage") or {}).get("output_tokens_details") or {}).get("thinking_tokens")
+                        if thinking and message_first_turn:
+                            message_first_turn["_thinking_usage"] = thinking
 
                 elif isinstance(message, AssistantMessage):
                     # Сообщения с parent_tool_use_id — изнутри встроенного Agent-тула
@@ -758,6 +769,7 @@ class ClaudeBackend(BaseBackend):
                                     "content": block.text,
                                     "_uuid": message.uuid,
                                 })
+                                message_first_turn = message_first_turn or turns[-1]
                         elif isinstance(block, ToolUseBlock):
                             # MCP-обёртки наших скиллов прилетают как mcp__slon__<name>,
                             # внутренний учёт ведём по короткому имени.
@@ -777,6 +789,7 @@ class ClaudeBackend(BaseBackend):
                                     }],
                                     "_uuid": message.uuid,
                                 })
+                                message_first_turn = message_first_turn or turns[-1]
                         # ThinkingBlock — пропускаем
 
                 elif isinstance(message, UserMessage):
@@ -797,6 +810,12 @@ class ClaudeBackend(BaseBackend):
                                     "content": result if isinstance(result, str) else json.dumps(result, ensure_ascii=False),
                                     "_uuid": message.uuid,
                                 })
+                                # Сами картинки в память не кладём, только их размеры — для подсчёта токенов.
+                                images = [b["source"]["data"] for b in (raw if isinstance(raw, list) else [])
+                                          if isinstance(b, dict) and b.get("type") == "image"
+                                          and (b.get("source") or {}).get("type") == "base64"]
+                                if images:
+                                    turns[-1]["_image_sizes"] = [list(image_size(base64.b64decode(data))) for data in images]
 
                 elif isinstance(message, SystemMessage):
                     # Fable рефузит кибербез/био-контент, Claude Code молча

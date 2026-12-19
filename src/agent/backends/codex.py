@@ -505,6 +505,8 @@ class CodexBackend(BaseBackend):
         turn = self.from_response_items(items)
         if text and "content" not in turn:
             turn["content"] = text
+        if reasoning_tokens := (usage.get("output_tokens_details") or {}).get("reasoning_tokens"):
+            turn["_thinking_usage"] = reasoning_tokens
         for call in turn.get("tool_calls", []):
             log.info("[codex] function_call: %s", call["function"]["name"])
         if not turn.get("content") and not turn.get("tool_calls"):

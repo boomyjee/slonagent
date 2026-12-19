@@ -6,6 +6,8 @@ session_id state, переиспользование клиента.
     .venv\\Scripts\\python -m pytest tests/test_claude_agent.py -v
 """
 import asyncio
+import base64
+import io
 import json
 import os
 import re
@@ -25,6 +27,8 @@ sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
 from agent import Skill, tool
+from PIL import Image
+from src.memory.memory import Memory
 from src.memory.providers.base import BaseProvider
 from claude_agent_sdk import (
     AssistantMessage,
@@ -823,6 +827,59 @@ class TestLlmBlockConversion:
         await agent.llm()
 
         assert asyncio.get_running_loop().time() - started < 0.5
+
+    @pytest.mark.asyncio
+    async def test_tool_result_keeps_image_sizes_not_images(self, mock_client_class):
+        # Картинку Claude видит, но в памяти от неё только размер — чтобы её вес учитывался в подсчёте.
+        _, client = mock_client_class
+        agent = make_agent()
+        png = io.BytesIO()
+        Image.new("RGB", (640, 480)).save(png, "PNG")
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.b64encode(png.getvalue()).decode()}}
+        client.receive_messages = lambda: aiter_messages([
+            self._tool_use("t1", "u1"),
+            UserMessage(content=[ToolResultBlock(tool_use_id="t1", is_error=False, content=[
+                {"type": "text", "text": "{}"}, image, {"type": "text", "text": "[Image: source: x.png]"}])],
+                parent_tool_use_id=None, tool_use_result=None, uuid="u2"),
+            self._say("вижу", "u3"),
+            self._done(),
+        ])
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [(t["role"], t.get("_uuid")) for t in turns] == [("assistant", "u1"), ("tool", "u2"), ("assistant", "u3")]
+        assert turns[1]["content"] == "{}\n[Image: source: x.png]"
+        assert turns[1]["_image_sizes"] == [[640, 480]]
+        assert Memory.count_tokens([turns[1]]) == Memory.count_tokens([{"content": turns[1]["content"]}]) \
+            + Memory.count_image_size_tokens(640, 480)
+
+    @pytest.mark.asyncio
+    async def test_thinking_weight_goes_to_the_first_turn_of_its_request(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+
+        def delta(thinking):
+            return stream_event("message_delta", usage={"output_tokens": 100,
+                                                         "output_tokens_details": {"thinking_tokens": thinking}})
+        client.receive_messages = lambda: aiter_messages([
+            stream_event("message_start"),
+            AssistantMessage(content=[ToolUseBlock(id="t1", name="search", input={}),
+                                      ToolUseBlock(id="t2", name="search", input={})],
+                             model="claude", parent_tool_use_id=None, error=None, usage={}, message_id="m1",
+                             stop_reason="tool_use", session_id="s", uuid="u1"),
+            delta(80),
+            self._tool_result("t1", "u2"),
+            self._tool_result("t2", "u3"),
+            stream_event("message_start"),
+            self._say("готово", "u4"),
+            delta(0),
+            self._done(),
+        ])
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [t.get("_thinking_usage") for t in turns] == [80, None, None, None, None]
 
     @pytest.mark.asyncio
     async def test_tool_result_becomes_tool_role(self, mock_client_class):

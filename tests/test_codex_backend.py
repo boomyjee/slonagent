@@ -19,6 +19,7 @@ from agent import Skill, tool
 from src.agent.agent import Agent, BadFinishReason
 from src.agent.backends import codex
 from src.agent.backends.codex import CodexBackend
+from src.memory.memory import Memory
 from src.transport.base import BaseTransport
 
 
@@ -340,6 +341,24 @@ async def test_tool_call_answer_becomes_a_turn_the_agent_loop_can_dispatch(monke
     assert CodexBackend.to_response_items([turn]) == [reasoning, call]
     assert turn["_codex_items"] == [reasoning, call]
     assert agent.transport.send_thinking.await_args_list[-1].args[0] == "думаю"
+
+
+async def test_thinking_weight_reported_by_the_server_is_kept_in_the_turn(monkeypatch):
+    # Мысли уходят модели в каждом запросе внутри _codex_items — оценка их не видит.
+    reasoning = {"type": "reasoning", "id": "rs_1", "encrypted_content": "BLOB", "summary": []}
+    agent, _, _ = make_backend(monkeypatch, [[
+        {"type": "response.output_item.done", "item": reasoning},
+        {"type": "response.output_text.delta", "delta": "ок"},
+        {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant",
+                                                       "content": [{"type": "output_text", "text": "ок"}]}},
+        completed({"output_tokens": 900, "output_tokens_details": {"reasoning_tokens": 850}}),
+    ]])
+    agent.memory._turns.append({"role": "user", "content": "вопрос"})
+
+    turn = await agent.llm()
+
+    assert turn["_thinking_usage"] == 850
+    assert Memory.count_tokens([turn]) == 850 + Memory.count_tokens([{"content": "ок"}])
 
 
 async def test_text_answer_streams_to_chat(monkeypatch):

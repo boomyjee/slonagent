@@ -6,7 +6,7 @@ from PIL import Image
 log = logging.getLogger(__name__)
 
 
-def _image_size(header: bytes) -> tuple[int, int]:
+def image_size(header: bytes) -> tuple[int, int]:
     # У PNG размер известен до метаданных, а Pillow читает вплоть до первого IDAT.
     if len(header) >= 24 and header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
         return struct.unpack_from(">II", header, 16)
@@ -101,8 +101,12 @@ class Memory:
         return int(cyrillic / 2.5 + (len(text) - cyrillic) / 4)
 
     @staticmethod
-    def count_image_tokens(image_url: dict | str | None) -> int:
+    def count_image_size_tokens(w: int, h: int) -> int:
         """Общая оценка по замерам Codex: 1,2 токена за блок 32×32, включая неполные."""
+        return round(math.ceil(w / 32) * math.ceil(h / 32) * 1.2)
+
+    @staticmethod
+    def count_image_tokens(image_url: dict | str | None) -> int:
         fallback = 1500
         url = image_url.get("url") if isinstance(image_url, dict) else image_url
         if not isinstance(url, str) or not url.startswith("data:"):
@@ -115,9 +119,9 @@ class Memory:
         start = len(prefix) + 1
         for length in (4096, 128 * 1024):
             try:
-                w, h = _image_size(base64.b64decode(url[start:start + length]))
+                w, h = image_size(base64.b64decode(url[start:start + length]))
                 if w > 0 and h > 0:
-                    return round(math.ceil(w / 32) * math.ceil(h / 32) * 1.2)
+                    return Memory.count_image_size_tokens(w, h)
             except (ValueError, OSError, SyntaxError, struct.error, Image.DecompressionBombError):
                 if start + length >= len(url):
                     break
@@ -129,6 +133,8 @@ class Memory:
         for turn in turns:
             if not isinstance(turn, dict):
                 continue
+            total += turn.get("_thinking_usage", 0)
+            total += sum(Memory.count_image_size_tokens(w, h) for w, h in turn.get("_image_sizes", []))
             content = turn.get("content")
             if isinstance(content, str):
                 total += Memory.count_text_tokens(content)
