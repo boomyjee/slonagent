@@ -588,6 +588,12 @@ class ClaudeBackend(BaseBackend):
                     # Неудачный connect не должен оставлять полуживой клиент.
                     self._client = None
                     raise
+                self._client_cost_usd = 0.0
+                if use_resume and (jsonl_path := self._claude_session_jsonl(session_id)):
+                    with open(jsonl_path, encoding="utf-8") as f:
+                        for line in f:
+                            if '"type":"cost-state"' in line:
+                                self._client_cost_usd = json.loads(line)["totalCostUSD"]
 
             try:
                 try:
@@ -601,7 +607,6 @@ class ClaudeBackend(BaseBackend):
 
             self._client_append = append_text
             self._client_skills_fp = skills_fp
-            self._client_cost_usd = 0.0
             self._save_state({"session_id": session_id, "created": True})
         else:
             log.info("[claude_agent] reusing live claude")
