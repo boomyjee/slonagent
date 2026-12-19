@@ -143,7 +143,7 @@ def test_resolve_slonagent_root_read(sb):
 
 
 def test_resolve_slonagent_file_read(sb):
-    expected = os.path.join(sb._lib_dir(), "agent.py")
+    expected = os.path.realpath(os.path.join(sb._lib_dir(), "agent.py"))
     assert sb.resolve_path("/slonagent/agent.py") == expected
 
 
