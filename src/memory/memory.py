@@ -181,14 +181,17 @@ class Memory:
         return self._turns
 
     async def add_turn(self, *turns: dict):
+        rich = []
         for turn in turns:
             if "_timestamp" not in turn:
                 turn = {**turn, "_timestamp": datetime.now(timezone.utc).isoformat()}
             turn = {**turn, "_thread_id": self.thread_id}
             if self.anonymous:
                 turn["_anonymous"] = True
-            self._turns.append(turn)
-            if turn.get("role") == "assistant" and not turn.get("tool_calls"):
-                self.save()
-            for provider in self.providers:
+            rich.append(turn)
+
+        self._turns += rich
+        self.save()
+        for provider in self.providers:
+            for turn in rich:
                 await provider.add_turn(turn)
