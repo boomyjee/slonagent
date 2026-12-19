@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -75,7 +76,7 @@ def stream_event(etype: str, **kwargs) -> StreamEvent:
 
 
 async def aiter_messages(messages):
-    """Превращает список сообщений в async-итератор для receive_response."""
+    """Превращает список сообщений в async-итератор для receive_messages."""
     for msg in messages:
         yield msg
 
@@ -263,7 +264,6 @@ class TestSyncDesync:
 
 async def _repair(agent):
     await agent.process_message([{"type": "text", "text": "/repair"}])
-    await agent.next_message(wait_for_message=False)  # отложенный /repair выполняется, когда агент свободен
 
 
 @pytest.mark.asyncio
@@ -278,6 +278,14 @@ async def test_repair_starts_a_new_session_with_empty_memory_when_diverged():
     assert agent.memory._turns == [] and backend._load_state() == {}
     assert await backend._sync_claude_session("sess-new") == 0
     agent.transport.send_message.assert_awaited_with("🔧 Сессия Claude начата заново, текущая память треда очищена.")
+
+
+@pytest.mark.asyncio
+async def test_repair_waits_for_the_answer_to_end():
+    agent = make_agent()
+    agent.backend_impl.answering = True
+    await _repair(agent)
+    agent.transport.send_message.assert_awaited_with("Сейчас идёт ответ — сначала /stop.")
 
 
 @pytest.mark.asyncio
@@ -480,7 +488,7 @@ class TestLlmBlockConversion:
     @pytest.mark.asyncio
     async def test_text_block_becomes_assistant_content(self, mock_client_class):
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[TextBlock(text="hello")],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -508,7 +516,7 @@ class TestLlmBlockConversion:
     async def test_sent_request_without_answer_is_not_sent_again(self, mock_client_class):
         # /stop до первого слова: ответа нет, но U1 Claude уже получил — со следующим ходом уходит только U2.
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([ResultMessage(
+        client.receive_messages = lambda: aiter_messages([ResultMessage(
             subtype="success", duration_ms=0, duration_api_ms=0, is_error=False, num_turns=1,
             session_id="s", total_cost_usd=0.0, usage={}, result=None, uuid="r1")])
         agent = make_agent()
@@ -524,10 +532,10 @@ class TestLlmBlockConversion:
 
     @pytest.mark.asyncio
     async def test_error_keeps_what_claude_already_did(self, mock_client_class):
-        # Сделанное до ошибки уже в сессии Claude — без этого в памяти синхронизация увидит,
-        # что сессия ушла вперёд. Вызов без результата закрывается заглушкой.
+        # Сделанное до ошибки уже в сессии Claude — как и при /stop, llm() возвращает эти ходы
+        # (агент запишет их в память) и сам сообщает об ошибке. Вызов без результата закрывается заглушкой.
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="t1", name="search", input={})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -543,16 +551,16 @@ class TestLlmBlockConversion:
         agent = make_agent()
         agent.memory._turns.append({"role": "user", "content": "go"})
 
-        with pytest.raises(RuntimeError, match="сбой"):
-            await agent.llm()
+        turns = await agent.llm()
 
-        assert [(t["role"], t.get("_uuid"), t.get("content")) for t in agent.memory._turns[1:]] == [
+        assert [(t["role"], t.get("_uuid"), t.get("content")) for t in turns] == [
             ("assistant", "u1", None), ("tool", None, "[прервано]")]
+        agent.transport.send_message.assert_awaited_with("⚠️ Ошибка: сбой")
 
     @pytest.mark.asyncio
     async def test_tool_use_becomes_tool_calls(self, mock_client_class):
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="t1", name="search", input={"q": "x"})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -581,10 +589,245 @@ class TestLlmBlockConversion:
         # transport.on_tool_call вызывается с именем и аргументами
         agent.transport.on_tool_call.assert_called_once_with("search", {"q": "x"})
 
+    @staticmethod
+    def _say(text, uuid):
+        return AssistantMessage(content=[TextBlock(text=text)], model="claude", parent_tool_use_id=None, error=None,
+                                usage={}, message_id=uuid, stop_reason="end_turn", session_id="s", uuid=uuid)
+
+    @staticmethod
+    def _done():
+        return ResultMessage(subtype="success", duration_ms=0, duration_api_ms=0, is_error=False, num_turns=1,
+                             session_id="s", total_cost_usd=0.0, usage={}, result=None, uuid="r")
+
+    @pytest.mark.asyncio
+    async def test_message_during_answer_inserted_into_the_same_turn(self, mock_client_class):
+        # Сообщение ушло Claude сразу; он вставил его после результата тула, новый ход не начался.
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield AssistantMessage(content=[ToolUseBlock(id="t1", name="search", input={})], model="claude",
+                                   parent_tool_use_id=None, error=None, usage={}, message_id="m1",
+                                   stop_reason="tool_use", session_id="s", uuid="u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            yield UserMessage(content=[ToolResultBlock(tool_use_id="t1", content="found", is_error=False)],
+                              parent_tool_use_id=None, tool_use_result=None, uuid="u2")
+            yield self._say("учёл", "u3")
+            yield self._done()
+            await asyncio.Event().wait()  # нового хода нет, поток SDK бесконечен
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [(t["role"], t.get("_uuid")) for t in turns] == [
+            ("assistant", "u1"), ("tool", "u2"), ("user", None), ("assistant", "u3")]
+        assert turns[2]["content"] == [{"type": "text", "text": "и ещё вот это"}]
+        assert client.query.await_count == 2 and agent._message_queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_message_during_answer_starts_a_new_turn_that_is_read_too(self, mock_client_class):
+        # Тулов после сообщения не было — Claude начинает с ним новый ход сразу после ResultMessage.
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield self._say("первый ответ", "u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            yield self._done()
+            yield self._say("ответ на дописанное", "u2")  # новый ход
+            yield self._done()
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [(t["role"], t.get("content") if t["role"] == "assistant" else None) for t in turns] == [
+            ("assistant", "первый ответ"), ("user", None), ("assistant", "ответ на дописанное")]
+
+    @staticmethod
+    def _tool_use(call_id, uuid, parent=None):
+        return AssistantMessage(content=[ToolUseBlock(id=call_id, name="search", input={})], model="claude",
+                                parent_tool_use_id=parent, error=None, usage={}, message_id=uuid,
+                                stop_reason="tool_use", session_id="s", uuid=uuid)
+
+    @staticmethod
+    def _tool_result(call_id, uuid):
+        return UserMessage(content=[ToolResultBlock(tool_use_id=call_id, content="found", is_error=False)],
+                           parent_tool_use_id=None, tool_use_result=None, uuid=uuid)
+
+    async def _stop_after_addition(self, agent, client) -> list:
+        """Claude вызвал тул, пока он работает — дописали сообщение (оно ушло Claude), затем /stop."""
+        async def answer():
+            yield self._tool_use("t1", "u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            await asyncio.Event().wait()  # тул идёт долго
+
+        client.receive_messages = answer
+        client.receive_response = lambda: aiter_messages([ResultMessage(
+            subtype="error_during_execution", duration_ms=0, duration_api_ms=0, is_error=True, num_turns=1,
+            session_id="s", total_cost_usd=0.0, usage={}, result=None, uuid="r")])
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        answering = asyncio.create_task(agent.llm())
+        while client.query.await_count < 2:
+            await asyncio.sleep(0.05)
+        answering.cancel()
+        return await answering
+
+    @pytest.mark.asyncio
+    async def test_stop_after_message_during_answer_keeps_it_and_stops_sending(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+        sent_before_interrupt = []
+        client.interrupt = AsyncMock(side_effect=lambda: sent_before_interrupt.append(client.query.await_count))
+
+        turns = await self._stop_after_addition(agent, client)
+
+        assert [(t["role"], t.get("_uuid"), t.get("content")) for t in turns] == [
+            ("assistant", "u1", None), ("tool", None, "[прервано]"),
+            ("user", None, [{"type": "text", "text": "и ещё вот это"}])]
+        # Отправка остановлена до interrupt() и больше не идёт — новое ждёт следующего ответа.
+        assert sent_before_interrupt == [2]
+        await agent.process_message([{"type": "text", "text": "после /stop"}])
+        await asyncio.sleep(0.5)
+        assert client.query.await_count == 2 and agent._message_queue.qsize() == 1
+
+    @pytest.mark.asyncio
+    async def test_next_answer_does_not_resend_what_was_sent_during_the_previous_one(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+        client.interrupt = AsyncMock()
+        await agent.memory.add_turn(*await self._stop_after_addition(agent, client))
+
+        queried = []
+        real_build = agent.backend_impl._build_user_query
+        agent.backend_impl._build_user_query = lambda pending: queried.append(pending) or real_build(pending)
+        agent.backend_impl._sync_claude_session = AsyncMock(return_value=0)  # сессии на диске у мока нет
+        client.receive_messages = lambda: aiter_messages([self._say("ок", "u5"), self._done()])
+        agent.memory._turns.append({"role": "user", "content": "дальше",
+                                    "_timestamp": datetime.now(timezone.utc).isoformat()})
+        await agent.llm()
+
+        assert queried == [[{"role": "user", "content": "дальше"}]]
+
+    @pytest.mark.asyncio
+    async def test_error_after_message_during_answer_keeps_it(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield self._tool_use("t1", "u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            yield ResultMessage(subtype="error_during_execution", duration_ms=0, duration_api_ms=0, is_error=True,
+                                num_turns=1, session_id="s", total_cost_usd=0.0, usage={}, result="сбой", uuid="r")
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [(t["role"], t.get("_uuid")) for t in turns] == [("assistant", "u1"), ("tool", None), ("user", None)]
+        agent.transport.send_message.assert_awaited_with("⚠️ Ошибка: сбой")
+
+    @pytest.mark.asyncio
+    async def test_message_during_the_final_check_waits_for_the_next_answer(self, mock_client_class):
+        # После ResultMessage секунду ждём, не начнёт ли Claude новый ход с дописанным, — в эту
+        # секунду новое не отправляется, а остаётся в очереди агента.
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield self._say("ответ", "u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            yield self._done()
+            await agent.process_message([{"type": "text", "text": "и вот это"}])
+            await asyncio.Event().wait()  # Claude вставил дописанное в этот ход — нового нет
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [t["role"] for t in turns] == ["assistant", "user"]
+        await asyncio.sleep(0.5)
+        assert client.query.await_count == 2 and agent._message_queue.qsize() == 1
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_sent_while_a_claude_message_is_handled(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+        sent_while_handling = []
+
+        async def slow_send(*args, **kwargs):
+            if not sent_while_handling:
+                await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+                await asyncio.sleep(0.5)
+                sent_while_handling.append(client.query.await_count)
+        agent.transport.send_message = AsyncMock(side_effect=slow_send)
+
+        async def answer():
+            yield stream_event("content_block_delta", delta={"type": "text_delta", "text": "отв"})
+            await asyncio.sleep(0.4)  # ждём Claude — теперь дописанное уходит
+            yield self._say("ответ", "u1")
+            yield self._done()
+            await asyncio.Event().wait()
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        await agent.llm()
+
+        assert sent_while_handling == [1] and client.query.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_message_during_answer_is_not_placed_before_subagent_messages(self, mock_client_class):
+        # Сообщения субагента идут между вызовом Agent и его результатом — дописанное встаёт
+        # перед следующим ответом самого Claude, иначе разорвало бы пару вызов–результат.
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield self._tool_use("t1", "u1")
+            await agent.process_message([{"type": "text", "text": "и ещё вот это"}])
+            await asyncio.sleep(0.4)  # пока ждём Claude, llm() заглядывает в очередь раз в 0.3 с
+            yield AssistantMessage(content=[TextBlock(text="субагент")], model="claude", parent_tool_use_id="t1",
+                                   error=None, usage={}, message_id="s1", stop_reason="end_turn",
+                                   session_id="s", uuid="s1")
+            yield self._tool_result("t1", "u2")
+            yield self._say("учёл", "u3")
+            yield self._done()
+            await asyncio.Event().wait()
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        turns = await agent.llm()
+
+        assert [(t["role"], t.get("_uuid")) for t in turns] == [
+            ("assistant", "u1"), ("tool", "u2"), ("user", None), ("assistant", "u3")]
+
+    @pytest.mark.asyncio
+    async def test_without_messages_during_answer_it_ends_right_after_result(self, mock_client_class):
+        _, client = mock_client_class
+        agent = make_agent()
+
+        async def answer():
+            yield self._say("ответ", "u1")
+            yield self._done()
+            await asyncio.Event().wait()
+
+        client.receive_messages = answer
+        agent.memory._turns.append({"role": "user", "content": "go"})
+        started = asyncio.get_running_loop().time()
+        await agent.llm()
+
+        assert asyncio.get_running_loop().time() - started < 0.5
+
     @pytest.mark.asyncio
     async def test_tool_result_becomes_tool_role(self, mock_client_class):
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="t1", name="search", input={})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -625,7 +868,7 @@ class TestLlmBlockConversion:
         """Каждый text_delta должен слать в транспорт АККУМУЛИРОВАННЫЙ текст,
         не дельту. Иначе UI получит куски вместо растущего сообщения."""
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             stream_event("content_block_start", content_block={"type": "text"}),
             stream_event("content_block_delta", delta={"type": "text_delta", "text": "Hi"}),
             stream_event("content_block_delta", delta={"type": "text_delta", "text": ", "}),
@@ -658,7 +901,7 @@ class TestLlmBlockConversion:
     @pytest.mark.asyncio
     async def test_stream_thinking_delta_accumulates(self, mock_client_class):
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             stream_event("content_block_start", content_block={"type": "thinking"}),
             stream_event("content_block_delta", delta={"type": "thinking_delta", "thinking": "Let "}),
             stream_event("content_block_delta", delta={"type": "thinking_delta", "thinking": "me think"}),
@@ -704,7 +947,7 @@ class TestSubagentMessages:
         У субагента StreamEvent'ов нет (probe подтвердил), поэтому текст приходит
         целым TextBlock'ом и из этой ветки должен уйти в чат."""
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="agent_call", name="Agent", input={"subagent_type": "haiku"})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -748,7 +991,7 @@ class TestSubagentMessages:
         """ToolUseBlock субагента — on_tool_call зовётся (как и раньше), но в
         turns не пишется."""
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="agent_call", name="Agent", input={})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -805,7 +1048,7 @@ class TestSubagentMessages:
         с TextBlock внутри. В turns не идёт (там обрабатываются только ToolResult'ы),
         в transport тоже не шлём."""
         _, client = mock_client_class
-        client.receive_response = lambda: aiter_messages([
+        client.receive_messages = lambda: aiter_messages([
             AssistantMessage(
                 content=[ToolUseBlock(id="agent_call", name="Agent", input={})],
                 model="claude", parent_tool_use_id=None, error=None,
@@ -848,7 +1091,7 @@ class TestSessionLifecycle:
             instance.connect = AsyncMock()
             instance.query = AsyncMock()
             instance.disconnect = AsyncMock()
-            instance.receive_response = lambda: aiter_messages([
+            instance.receive_messages = lambda: aiter_messages([
                 ResultMessage(
                     subtype="success", duration_ms=0, duration_api_ms=0,
                     is_error=False, num_turns=1, session_id="s",
@@ -903,7 +1146,7 @@ class TestClientReuse:
             instance.connect = AsyncMock()
             instance.query = AsyncMock()
             instance.disconnect = AsyncMock()
-            instance.receive_response = lambda: aiter_messages([
+            instance.receive_messages = lambda: aiter_messages([
                 ResultMessage(
                     subtype="success", duration_ms=0, duration_api_ms=0,
                     is_error=False, num_turns=1, session_id="s",
@@ -1237,6 +1480,60 @@ def _make_stop_test_agent(skills=None, sdk_options=None):
         transport=transport,
     )
     return agent, transport
+
+
+class _QuickSkill(Skill):
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+
+    @tool("Операция на несколько секунд. Используй, когда просят 'быструю тулзу'.")
+    async def quick_thing(self) -> dict:
+        self.entered.set()
+        await asyncio.sleep(3)
+        return {"status": "ok"}
+
+
+@pytest.mark.integration
+class TestClaudeMessageDuringAnswer:
+    """Сообщение, дописанное пока Claude отвечает, уходит ему сразу и попадает в этот же ответ:
+    либо после результата тула, либо отдельным ходом сразу после ResultMessage."""
+
+    @staticmethod
+    async def _answer_with_addition(agent, transport, prompt: str, ready: asyncio.Event) -> list:
+        try:
+            await agent.start(run_loop=True)
+            await agent.process_message([{"type": "text", "text": prompt}])
+            await asyncio.wait_for(ready.wait(), timeout=30.0)
+            await agent.process_message([{"type": "text", "text":
+                "Дополнение: в конце ответа обязательно добавь слово БАНАН."}])
+            await asyncio.wait_for(transport.processing_done.wait(), timeout=90.0)
+            await agent.backend_impl._sync_claude_session(agent.backend_impl._load_state()["session_id"])
+            return list(agent.memory._turns)
+        finally:
+            await agent.close()
+
+    @staticmethod
+    def _banana_after_addition(turns: list) -> int:
+        added = next(i for i, t in enumerate(turns) if t["role"] == "user" and "БАНАН" in str(t["content"]))
+        assert any(t["role"] == "assistant" and "БАНАН" in str(t.get("content", "")).upper()
+                   for t in turns[added + 1:]), turns
+        return added
+
+    @pytest.mark.asyncio
+    async def test_during_a_tool_it_goes_into_the_same_turn(self):
+        skill = _QuickSkill()
+        agent, transport = _make_stop_test_agent(skills=[skill])
+        turns = await self._answer_with_addition(
+            agent, transport, "Вызови тулзу quick_thing один раз, потом ответь одним словом: готово.", skill.entered)
+        assert turns[self._banana_after_addition(turns) - 1]["role"] == "tool", turns
+
+    @pytest.mark.asyncio
+    async def test_during_final_text_it_gets_its_own_turn(self):
+        agent, transport = _make_stop_test_agent()
+        self._banana_after_addition(await self._answer_with_addition(
+            agent, transport, "Напиши 30 пронумерованных предложений о погоде, каждое с новой строки.",
+            transport.streaming_started))
 
 
 @pytest.mark.integration

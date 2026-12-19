@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 from contextlib import suppress
+from datetime import datetime, timezone
 from importlib.metadata import version
 
 from packaging.requirements import Requirement
@@ -99,15 +100,13 @@ class SessionDiverged(RuntimeError):
 class ClaudeAgentSkill(Skill):
     @bypass("repair", "Если сессия Claude разошлась с памятью — начать её заново и очистить текущую память треда",
             standalone=True)
-    def repair_command(self, args: str) -> str:
-        # Выполняем, когда агент свободен, — не посреди ответа.
-        async def repair():
-            repaired = await self.agent.backend_impl.repair()
-            await self.agent.transport.send_message(
-                "🔧 Сессия Claude начата заново, текущая память треда очищена." if repaired
-                else "Сессия Claude совпадает с памятью — чинить нечего.")
-        self.agent.call_before_next_message(repair())
-        return ""
+    async def repair_command(self, args: str) -> str:
+        backend = self.agent.backend_impl
+        if backend.answering:  # посреди ответа ходов этого ответа ещё нет в памяти — сверять не с чем
+            return "Сейчас идёт ответ — сначала /stop."
+        if await backend.repair():
+            return "🔧 Сессия Claude начата заново, текущая память треда очищена."
+        return "Сессия Claude совпадает с памятью — чинить нечего."
 
 
 class ClaudeBackend(BaseBackend):
@@ -145,6 +144,7 @@ class ClaudeBackend(BaseBackend):
         # Эфемерный агент: session_id живёт в памяти инстанса, на диск ничего не пишем.
         self._memory_state: dict = {}
         self._last_sent: str | None = None  # _timestamp последнего отправленного Claude хода пользователя
+        self.answering = False  # идёт ответ Claude: llm() читает поток
 
     def __del__(self):
         # Эфемерный агент (memory_dir пуст) — на shutdown'е чистим за собой
@@ -619,6 +619,56 @@ class ClaudeBackend(BaseBackend):
         log.info("[claude_agent] query: %r (%d pending turns)", user_text[:80], len(pending))
         await self._client.query(self._build_user_query(self.agent.strip_contents_private(pending)), session_id=session_id)
         self._last_sent = pending[-1].get("_timestamp")
+        self.answering = True
+
+        injected = []  # ходы пользователя, отправленные Claude посреди ответа; встают перед его следующим ответом
+
+        async def messages():
+            """Сообщения ответа Claude. Пока ждём очередное, задача отправляет ему дописанное
+            пользователем: Claude вставит его в этот ход или сразу после ResultMessage (в пробе — в ту
+            же миллисекунду) начнёт с ним новый. Поэтому, если что-то ушло, после ResultMessage ждём
+            новый ход секунду."""
+            sent = False  # во время ответа отправили Claude дописанное — он может начать с ним новый ход
+            sending = asyncio.Lock()  # свободен, только пока ждём Claude, — тогда задача может отправлять
+
+            async def send_incoming():
+                nonlocal sent
+                while True:
+                    await asyncio.sleep(0.3)
+                    async with sending:
+                        content_parts, user_message_id, _ = await agent.next_message(wait_for_message=False)
+                        if content_parts:
+                            turn = {"role": "user", "content": content_parts, "_user_message_id": user_message_id,
+                                    "_timestamp": datetime.now(timezone.utc).isoformat()}
+                            injected.append(turn)
+                            sent = True
+                            self._last_sent = turn["_timestamp"]
+                            await self._client.query(self._build_user_query(agent.strip_contents_private([turn])),
+                                                     session_id=session_id)
+
+            await sending.acquire()
+            sender = asyncio.create_task(send_incoming())
+            stream = self._client.receive_messages()
+            try:
+                while True:
+                    sending.release()  # пока ждём Claude — задача может отправлять
+                    try:
+                        message = await anext(stream)
+                    finally:
+                        await sending.acquire()  # если задача сейчас отправляет — дожидаемся
+                    yield message
+                    if isinstance(message, ResultMessage):
+                        if not sent:
+                            return
+                        sent = False
+                        # Входящие тут не смотрим — замок у нас. Новый ход с дописанным Claude начинает
+                        # сразу (в пробе — в ту же миллисекунду): не начал за секунду — считаем, что не будет.
+                        try:
+                            yield await asyncio.wait_for(anext(stream), timeout=1.0)
+                        except TimeoutError:
+                            return
+            finally:
+                sender.cancel()  # замок у нас — задача не посреди отправки
 
         # Стримим. StreamEvent → UI. AssistantMessage / UserMessage — собираем
         # turn'ы в list. agent.loop запишет всё в memory и решит по tool_calls
@@ -634,7 +684,7 @@ class ClaudeBackend(BaseBackend):
         turns: list[dict] = []
 
         try:
-            async for message in self._client.receive_response():
+            async for message in messages():
                 if isinstance(message, StreamEvent):
                     event = message.event
                     etype = event.get("type", "")
@@ -674,6 +724,9 @@ class ClaudeBackend(BaseBackend):
                     # — для UI. У субагента StreamEvent'ов нет, текст приходит цельным
                     # TextBlock'ом, так что send_message делаем здесь.
                     is_sub = message.parent_tool_use_id is not None
+                    if not is_sub:  # дописанное Claude видит перед этим ответом
+                        turns += injected
+                        injected.clear()
                     if not is_sub and message.model and message.model not in turn_models:
                         turn_models.append(message.model)
                     # Один AssistantMessage = один API-вызов. ResultMessage даёт только
@@ -768,7 +821,6 @@ class ClaudeBackend(BaseBackend):
                     await agent.transport.send_message(
                         f"✅ Готово ({message.num_turns} turns, {who}, {cost})"
                     )
-                    return turns
         except asyncio.CancelledError:
             asyncio.current_task().uncancel()
             # Активные MCP-хендлеры глушит сам SDK: на interrupt() CLI шлёт
@@ -799,16 +851,16 @@ class ClaudeBackend(BaseBackend):
                     f"⚠️ Прервано ({cancelled_result.num_turns} turns, {cost})",
                 )
             self._close_dangling_calls(turns)
-            return turns
-        except Exception:
-            # Что Claude успел сделать до ошибки, уже в его сессии. Без этих ходов в памяти
-            # синхронизация увидит сессию, ушедшую вперёд.
+        except Exception as e:
+            # Что Claude успел сделать до ошибки, уже в его сессии: как и при /stop, возвращаем эти
+            # ходы, а не бросаем — иначе их нет в памяти и синхронизация увидит сессию, ушедшую вперёд.
+            log.warning("[claude_agent] ошибка посреди ответа: %s", e, exc_info=True)
             self._close_dangling_calls(turns)
-            if turns:
-                await agent.memory.add_turn(*turns)
-            raise
+            await agent.transport.send_message(f"⚠️ Ошибка: {e}")
+        finally:
+            self.answering = False
 
-        return turns
+        return turns + injected
 
     @staticmethod
     def _close_dangling_calls(turns: list):
