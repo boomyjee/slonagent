@@ -415,6 +415,7 @@ class App extends Component {
         const isUrl = activeTab.startsWith('url:');
         const isContext = activeTab.startsWith('context:');
         const activeFile = !isLogs && !isGit && !isUrl && !isContext ? activeTab : null;
+        const tabsSorted = [...tabs].sort((a, b) => a.id.localeCompare(b.id));
         this._webViews = this._webViews || {};
         return html`
             <${IdeContext.Provider} value=${ideContext}>
@@ -446,7 +447,7 @@ class App extends Component {
                         <div class=${cl.pane} style=${{display: isLogs ? 'flex' : 'none'}}>
                             <${Logs} logs=${logs} />
                         </div>
-                        ${tabs.filter(t => t.id.startsWith('git:')).map(t => html`
+                        ${tabsSorted.filter(t => t.id.startsWith('git:')).map(t => html`
                             <div key=${t.id} class=${cl.pane}
                                  style=${{display: activeTab === t.id ? 'flex' : 'none'}}>
                                 <${Git} path=${t.id.slice(4)}
@@ -455,12 +456,12 @@ class App extends Component {
                                         onOpenFile=${this._openFile}
                                         onOpenGitShow=${this._openGitShow} />
                             </div>`)}
-                        ${tabs.filter(t => t.id.startsWith('context:')).map(t => html`
+                        ${tabsSorted.filter(t => t.id.startsWith('context:')).map(t => html`
                             <div key=${t.id} class=${cl.pane}
                                  style=${{display: activeTab === t.id ? 'flex' : 'none'}}>
                                 <${Context} threadId=${t.id.slice(8)} active=${activeTab === t.id} />
                             </div>`)}
-                        ${tabs.filter(t => t.id.startsWith('url:')).map(t => html`
+                        ${tabsSorted.filter(t => t.id.startsWith('url:')).map(t => html`
                             <div key=${t.id}
                                  class="${cl.pane} ${cl.urlPane}${activeTab === t.id ? '' : ' ' + cl.urlPaneHidden}">
                                 <${WebView} url=${t.id.slice(4)}
