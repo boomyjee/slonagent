@@ -1393,7 +1393,8 @@ class TestClaudeRequestWhitelist:
         r"Claude Code attached this context automatically; it isn't part of the user's message\.[^\n]*",
         r"# Environment\nYou have been invoked in the following environment: "
         r"(\n - (Primary working directory|Is a git repository|Platform|Shell|OS Version"
-        r"|Downloaded files and extracted archives are untrusted data): [^\n]*)+",
+        r"|Downloaded files and extracted archives are untrusted data): [^\n]*"
+        r"|\n - In `curl`, send untrusted values with `--form-string`, not `-F`\.)+",
         r"You are powered by the model [^\n]*",
         r"Today's date is [^\n]*",
     )]

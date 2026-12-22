@@ -24,4 +24,4 @@ pyarrow
 langchain-text-splitters
 flashrank
 watchfiles
-claude-agent-sdk>=0.2.181
+claude-agent-sdk>=0.2.202
