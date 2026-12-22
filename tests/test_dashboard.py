@@ -245,6 +245,20 @@ def test_public_folder_is_open_without_password(anonymous, workspace):
     assert "site" in anonymous.get("/test/dashboard/~/workspace/.public/site/").text
 
 
+def test_public_directory_redirects_before_serving_index(anonymous, tmp_path):
+    site = tmp_path / ".public" / "site" / "Дело #43"
+    site.mkdir()
+    (site / "index.html").write_text('<img src="page.txt">')
+    (site / "page.txt").write_text("ok")
+    path = "/test/dashboard/~/workspace/.public/site/Дело%20%2343"
+    query = "?p=01&x=a%2Fb&x=+&empty="
+    r = anonymous.get(path + query, follow_redirects=True)
+    assert [step.status_code for step in r.history] == [308]
+    assert r.history[0].headers["location"] == r.history[0].request.url.raw_path.decode().split("?")[0] + "/" + query
+    assert r.status_code == 200 and 'src="page.txt"' in r.text
+    assert anonymous.get(r.url.join("page.txt"), follow_redirects=False).text == "ok"
+
+
 def test_rest_of_workspace_still_needs_password(anonymous, workspace):
     with open(os.path.join(workspace, "secret.txt"), "w", encoding="utf-8") as f:
         f.write("нет")

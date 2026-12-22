@@ -3,7 +3,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from agent import Agent, Skill, tool
 from src.transport.web import WebTransport, WebFork
@@ -176,6 +176,11 @@ class DashboardFork(WebFork):
             return Response("Not allowed", status_code=403)
         path = Path(host_path)
         if path.is_dir():
+            raw_path = request.scope["raw_path"]
+            if not raw_path.endswith(b"/"):
+                query = request.scope["query_string"]
+                location = raw_path + b"/" + (b"?" + query if query else b"")
+                return RedirectResponse(location.decode("utf-8"), status_code=308)
             for name in self._WEB_INDEX_NAMES:
                 cand = path / name
                 if cand.is_file():

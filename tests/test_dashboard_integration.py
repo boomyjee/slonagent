@@ -287,7 +287,8 @@ class TestCGI:
         os.makedirs(os.path.join(dash["web_dir"], "subdir_html"), exist_ok=True)
         with open(os.path.join(dash["web_dir"], "subdir_html", "index.html"), "w", encoding="utf-8") as f:
             f.write("<h1>html-index</h1>")
-        r = await http_client.get(f"{dash['base']}/~/workspace/web/subdir_html")
+        r = await http_client.get(f"{dash['base']}/~/workspace/web/subdir_html", follow_redirects=True)
+        assert [step.status_code for step in r.history] == [308]
         assert r.status_code == 200
         assert "html-index" in r.text
 
@@ -295,7 +296,8 @@ class TestCGI:
         os.makedirs(os.path.join(dash["web_dir"], "subdir_py"), exist_ok=True)
         with open(os.path.join(dash["web_dir"], "subdir_py", "index.py"), "w", encoding="utf-8") as f:
             f.write("print('py-index')\n")
-        r = await http_client.get(f"{dash['base']}/~/workspace/web/subdir_py")
+        r = await http_client.get(f"{dash['base']}/~/workspace/web/subdir_py", follow_redirects=True)
+        assert [step.status_code for step in r.history] == [308]
         assert r.status_code == 200
         assert "py-index" in r.text
 
