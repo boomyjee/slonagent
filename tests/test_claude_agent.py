@@ -141,6 +141,13 @@ def _say(uuid: str, text: str = "a") -> dict:
     return _entry("assistant", uuid, {"type": "text", "text": text})
 
 
+def _synthetic(uuid: str, text: str) -> dict:
+    """Ответ, который написал сам Claude Code, а не модель."""
+    entry = _say(uuid, text)
+    entry["message"]["model"] = "<synthetic>"
+    return entry
+
+
 def _call(uuid: str, call_id: str) -> dict:
     return _entry("assistant", uuid, {"type": "tool_use", "id": call_id})
 
@@ -236,12 +243,21 @@ class TestSyncDesync:
             _call("A", "t1"),
             _result("R", "t1"),  # у слона этот вызов закрыт заглушкой
             _ask("stop", "[Request interrupted by user]"),
+            _synthetic("stub", "No response requested."),  # Claude Code вставил, поднимая сессию после /stop
             {"type": "system", "uuid": "err", "subtype": "api_error"},
             {"type": "attachment", "uuid": "att"},
             _ask("U2", "дальше"),
             _say("B", "ок"),
         ])
         assert pruned == 0
+
+    @pytest.mark.asyncio
+    async def test_api_error_text_saved_in_memory_matches(self):
+        # Текст ошибки API тоже пишет сам Claude Code, но его слон получил и сохранил.
+        agent = make_agent()
+        agent.memory._turns[:] = [
+            {"role": "user", "content": "q"}, {"role": "assistant", "content": "API Error", "_uuid": "E"}]
+        assert (await self._sync(agent, [_ask("U"), _synthetic("E", "API Error")]))[0] == 0
 
     @pytest.mark.asyncio
     async def test_compressed_part_is_cut_like_claude_compaction(self):
@@ -1680,6 +1696,26 @@ class TestClaudeStop:
             f"ожидаем interrupt-маркер в хвосте памяти, turns={turns}"
         )
         await agent.backend_impl._sync_claude_session(agent.backend_impl._load_state()["session_id"])
+
+    @pytest.mark.asyncio
+    async def test_conversation_goes_on_after_stop_in_a_new_process(self):
+        """После /stop процесс Claude пересоздаётся (память сжалась, сменилась системка) — и поднимает
+        сессию, которая кончается прерванным запросом. Второе сообщение после этого падало с «сессия
+        разошлась с памятью»: Claude Code вставил в сессию ответ, которого слон не видел."""
+        slow = _SlowSkill()
+        agent, transport = _make_stop_test_agent(skills=[slow])
+        try:
+            await self._run_until(agent, transport, "Вызови тулзу slow_thing с marker='hello' и дождись результата.",
+                                  slow.entered)
+            await agent.backend_impl.close()
+            for word in ("АРБУЗ", "ДЫНЯ"):
+                transport.processing_done.clear()
+                await agent.process_message([{"type": "text", "text": f"Ничего не вызывай, ответь одним словом: {word}"}])
+                await asyncio.wait_for(transport.processing_done.wait(), timeout=60.0)
+                last = agent.memory._turns[-1]
+                assert last["role"] == "assistant" and word in last["content"].upper(), transport.messages[-1]
+        finally:
+            await agent.close()
 
     @pytest.mark.asyncio
     async def test_no_phantom_done_after_interrupt(self):

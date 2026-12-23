@@ -319,6 +319,10 @@ class ClaudeBackend(BaseBackend):
             blocks = content if isinstance(content, list) else []
             if entry["type"] == "assistant" and all(b.get("type") in ("thinking", "redacted_thinking") for b in blocks):
                 continue
+            # «No response requested.» Claude Code сам дописывает в сессию после /stop, слону он не приходит.
+            # Тексты ошибок API тоже synthetic, но в памяти есть, поэтому пропускаем только неизвестные.
+            if entry["message"].get("model") == "<synthetic>" and entry["uuid"] not in ours:
+                continue
             if entry["type"] == "user":
                 # Результат вызова, который слон закрыл заглушкой, в памяти — заглушка без UUID.
                 if not any(b.get("type") == "tool_result" and b.get("tool_use_id") not in stubbed for b in blocks):
