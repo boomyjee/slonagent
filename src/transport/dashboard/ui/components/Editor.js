@@ -356,6 +356,16 @@ export class Editor extends Component {
     }
 
     closeFile(path) {
+        // Logs, Git and WebView hide the shared editor without unmounting it.
+        if (this.state.mediaPath === path) {
+            const player = this.base.querySelector('video, audio');
+            if (player) {
+                player.pause();
+                player.removeAttribute('src');
+                player.load();
+            }
+            this.setState({ mediaPath: null });
+        }
         this.models[path]?.model.dispose();
         delete this.models[path];
     }
