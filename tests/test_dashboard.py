@@ -5,6 +5,7 @@ workspace, drives it via FastAPI's TestClient (HTTP + WebSocket), and
 verifies the file-API behaviour and end-to-end watcher event delivery.
 """
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -16,8 +17,9 @@ from fastapi.testclient import TestClient
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from agent import Agent
 from src.transport.web import WebTransport, WebTransportServer
-from src.transport.dashboard import DashboardTransport
+from src.transport.dashboard import DashboardTransport, _LogHandler
 
 
 class _Sandbox:
@@ -56,13 +58,31 @@ class _Agent:
         pass
 
 
+class _LoggingAgent(_Agent, Agent):
+    """Настоящий по типу: _LogHandler ищет в стеке именно Agent."""
+
+    def __init__(self, id: str):
+        super().__init__("")
+        self.id = id
+
+    async def process_message(self, *args, **kwargs):
+        logging.warning("пишет %s", self.id)
+
+
 @pytest.fixture
 def workspace(tmp_path):
     return str(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def new_log_handler():
+    """Хендлер один на процесс и привязан к лупу, а луп у каждого теста свой."""
+    logging.getLogger().removeHandler(_LogHandler._installed)
+    _LogHandler._installed = None
+
+
 @pytest.fixture
-def transport(workspace):
+async def transport(workspace):
     # Pre-build the FastAPI app so WebTransportServer.start short-circuits
     # and never tries to spawn uvicorn / a tunnel.
     WebTransportServer._app = FastAPI()
@@ -225,14 +245,97 @@ def anonymous(workspace):
     async def start():
         # uvicorn планируется на этот loop и не успевает стартовать: нам нужно только приложение.
         WebTransportServer.start({"port": 0, "password_hash": "test"})
-    asyncio.run(start())
+        t.set_agent(_Agent(workspace))
 
     t = DashboardTransport()
-    t.set_agent(_Agent(workspace))
+    asyncio.run(start())
     os.makedirs(os.path.join(workspace, ".public", "site"))
     yield TestClient(WebTransportServer._app, base_url="http://localhost")
     t.cleanup()
     WebTransportServer._app = None
+
+
+async def test_logs_go_to_dashboard_of_agent_in_stack(transport, monkeypatch):
+    shown = []
+
+    async def send(event, replay=False):
+        shown.append((event["category"], event["text"].split(" - ")[-1]))
+
+    monkeypatch.setattr(transport.fork, "send", send)
+    await _LoggingAgent("test").process_message()
+    await _LoggingAgent("test:sub").process_message()
+    await _LoggingAgent("other").process_message()
+    logging.warning("ничей")
+    await asyncio.sleep(0.05)
+    assert shown == [("agent", "пишет test"), ("agent", "пишет test:sub"), ("global", "ничей")]
+
+
+async def test_logs_from_tasks_and_threads_go_to_who_started_them(transport, monkeypatch):
+    shown = []
+
+    async def send(event, replay=False):
+        shown.append(event["text"].split(" - ")[-1])
+
+    async def in_task():
+        logging.warning("задача")
+        await asyncio.to_thread(logging.warning, "поток из задачи")
+
+    class Starter(_LoggingAgent):
+        async def process_message(self):
+            await asyncio.to_thread(logging.warning, "поток")
+            await asyncio.create_task(in_task())
+
+    monkeypatch.setattr(transport.fork, "send", send)
+    await Starter("other").process_message()
+    await Starter("test").process_message()
+    await asyncio.to_thread(logging.warning, "ничей поток")
+    await asyncio.sleep(0.05)
+    assert shown == ["поток", "задача", "поток из задачи", "ничей поток"]
+
+
+async def test_global_logs_go_to_every_dashboard(transport, monkeypatch):
+    other = DashboardTransport()
+    other.set_agent(_LoggingAgent("other"))
+    shown = []
+    for name, fork in (("test", transport.fork), ("other", other.fork)):
+        async def send(event, replay=False, name=name):
+            shown.append((name, event["category"]))
+        monkeypatch.setattr(fork, "send", send)
+    logging.warning("ничей")
+    await asyncio.sleep(0.05)
+    other.cleanup()
+    assert sorted(shown) == [("other", "global"), ("test", "global")]
+
+
+async def test_foreign_object_does_not_break_tasks_and_threads(transport):
+    class Foreign:
+        @property
+        def agent(self):
+            raise RuntimeError("не готов")
+        fork = transport = __dict__ = agent
+
+        async def work(self):
+            return await asyncio.create_task(asyncio.sleep(0, "ok")), await asyncio.to_thread(str, "ok")
+
+    class Proxy(Foreign):
+        __slots__ = ()
+
+        def __getattribute__(self, name):
+            if name == "work":
+                return super().__getattribute__(name)
+            raise RuntimeError(name)
+
+    assert await Foreign().work() == ("ok", "ok")
+    assert await Proxy().work() == ("ok", "ok")
+
+
+def test_route_belongs_to_its_agent(anonymous, monkeypatch):
+    fork = WebTransport._forks["test"]
+    monkeypatch.setattr(fork, "ref_agent", _LoggingAgent("test"))
+    monkeypatch.setattr(fork.ref_agent, "thread_list", _LogHandler._find_agent_id, raising=False)
+    anonymous.cookies.set("auth", WebTransportServer._password_hash)
+    assert anonymous.get("/test/dashboard/api/thread_list").json() == "test"
+    assert _LogHandler._find_agent_id() is None
 
 
 def test_public_folder_is_open_without_password(anonymous, workspace):

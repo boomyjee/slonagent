@@ -1,8 +1,7 @@
 import { html, Component, css } from '../lib.js';
 
 const cl = {};
-const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-const CATS = ['agent', 'memory', 'transport'];
+const CATS = ['agent', 'memory', 'transport', 'global'];
 
 export class Logs extends Component {
     constructor(props) {
@@ -24,7 +23,7 @@ export class Logs extends Component {
                     const m = l.text.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),?\d*\s+(.*)/s);
                     const ts = m ? m[1] : '';
                     const body = m ? m[2] : l.text;
-                    return html`<div class="${cl.log} ${l.level}">${ts && html`<span class="ts">${ts}</span>`}${esc(body)}</div>`;
+                    return html`<div class="${cl.log} ${l.level}">${ts && html`<span class="ts">${ts}</span>`}${body}</div>`;
                 })}
             </div>
         </div>`;

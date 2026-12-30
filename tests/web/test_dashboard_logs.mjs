@@ -1,4 +1,4 @@
-// Tests for the dashboard Logs panel — three category buttons, plus
+// Tests for the dashboard Logs panel — four category buttons, plus
 // rendering of per-line timestamp prefix and level class.
 
 import { flush, fireMouse, makeContainer } from './_dom.mjs';
@@ -12,7 +12,7 @@ const { Logs } = await import('../../src/transport/dashboard/ui/components/Logs.
 function mount(logs = {}) {
     const container = makeContainer();
     let inst;
-    const merged = { agent: [], memory: [], transport: [], ...logs };
+    const merged = { agent: [], memory: [], transport: [], global: [], ...logs };
     render(html`<${Logs} ref=${c => { inst = c; }} logs=${merged} />`, container);
     return { logs: inst, container };
 }
@@ -45,13 +45,13 @@ test('clicking Memory switches the visible category', async () => {
     assert.doesNotMatch(container.textContent, /agent-A/);
 });
 
-test('all three category buttons are present', async () => {
+test('all four category buttons are present', async () => {
     const { container } = mount();
     await flush();
     const labels = [...container.querySelectorAll('div')]
         .map(d => d.textContent)
-        .filter(t => ['Agent', 'Memory', 'Transport'].includes(t));
-    assert.deepEqual([...new Set(labels)].sort(), ['Agent', 'Memory', 'Transport']);
+        .filter(t => ['Agent', 'Memory', 'Transport', 'Global'].includes(t));
+    assert.deepEqual([...new Set(labels)].sort(), ['Agent', 'Global', 'Memory', 'Transport']);
 });
 
 test('log lines get a level class on their <div>', async () => {
@@ -97,18 +97,17 @@ test('log text is rendered as text — no HTML element injection', async () => {
         agent: [{ level: 'INFO', text: 'tag <script>alert(1)</script>' }],
     });
     await flush();
-    // No real <script> element makes it into the DOM. (The component
-    // also calls esc() before letting Preact render — that's belt-and-
-    // braces; the text node would be safe either way.)
+    // Preact inserts the line as a text node: no element, and the text stays as is.
     assert.equal(container.querySelector('script'), null);
+    assert.match(container.textContent, /tag <script>alert\(1\)<\/script>/);
 });
 
 test('empty category renders no log lines but keeps the tab bar', async () => {
     const { container } = mount();
     await flush();
-    // Three tab buttons present.
+    // Four tab buttons present.
     const labels = [...container.querySelectorAll('div')]
         .map(d => d.textContent)
-        .filter(t => ['Agent', 'Memory', 'Transport'].includes(t));
-    assert.equal(labels.length, 3);
+        .filter(t => ['Agent', 'Memory', 'Transport', 'Global'].includes(t));
+    assert.equal(labels.length, 4);
 });

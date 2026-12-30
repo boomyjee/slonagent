@@ -1,11 +1,11 @@
-import asyncio, json, logging, mimetypes, os, re
-from contextvars import ContextVar
+import asyncio, contextvars, json, logging, mimetypes, os, re, sys
 from pathlib import Path
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from agent import Agent, Skill, tool
+from src.transport.base import BaseTransport
 from src.transport.web import WebTransport, WebFork
 from src.transport.web.fork import file_response
 from src.transport.web.server import WebTransportServer
@@ -17,15 +17,66 @@ from src.transport.dashboard.watcher import WatcherPool
 
 log = logging.getLogger(__name__)
 
-agent_context: ContextVar[str] = ContextVar("agent_id", default="main")
-
 
 class _LogHandler(logging.Handler):
     """Process-wide stdlib log handler — fan-out to per-fork dashboards.
-    Routing key — `agent_context` (ContextVar set in DashboardTransport.set_agent).
+    Агента находит по стеку вызовов. Ничьи записи идут во все дашборды категорией global.
     Без активного фока с этим id запись игнорируется."""
     _instances: dict[str, "DashboardFork"] = {}
     _installed: "logging.Handler | None" = None
+    _task_started_by = contextvars.ContextVar("task_started_by", default=None)
+
+    def __init__(self):
+        super().__init__()
+        self._loop = asyncio.get_running_loop()
+
+        # У новой задачи и потока свой стек, запустившего в нём нет. Поэтому запоминаем его при запуске:
+        # для задачи — в её контексте, для потока — аргументом в его стеке. Читает _find_agent_id.
+        def create_task(loop, coro, context=None):
+            if context is None:
+                context = contextvars.copy_context()
+                context.run(self._task_started_by.set, self._find_agent_id())
+            return asyncio.Task(coro, loop=loop, context=context)
+
+        def run_in_thread(thread_started_by, func, *args):
+            return func(*args)
+
+        run_in_executor = self._loop.run_in_executor
+        self._loop.run_in_executor = lambda executor, func, *args: run_in_executor(
+            executor, run_in_thread, self._find_agent_id(), func, *args)
+        self._loop.set_task_factory(create_task)
+
+    @classmethod
+    def _find_agent_id(cls) -> str | None:
+        """id агента, с которого началась работа: самый верхний в стеке вызовов.
+        Нет его в стеке — тот, кто запустил эту задачу или поток."""
+        agent_id = None
+        started_by = cls._task_started_by.get()
+        frame = sys._getframe()
+        while frame:
+            started_by = frame.f_locals.get("thread_started_by", started_by)
+            agent = cls._agent_of(frame.f_locals.get("self"))
+            if agent and agent.id:  # у временных агентов памяти id пустой
+                agent_id = agent.id.split(":")[0]  # субагент "a:sub" пишет в дашборд родителя
+            frame = frame.f_back
+        return agent_id or started_by
+
+    @staticmethod
+    def _agent_of(owner) -> "Agent | None":
+        """Агент того, чей метод в стеке: он сам — агент, форк или транспорт, либо хранит кого-то из них."""
+        if owner is None:
+            return None
+        try:
+            fields = object.__getattribute__(owner, "__dict__")  # getattr у чужого объекта выполнил бы его код
+            for known in (owner, fields.get("agent"), fields.get("fork"), fields.get("transport")):
+                if isinstance(known, Agent):
+                    return known
+                if isinstance(known, WebFork):
+                    return known.ref_agent
+                if isinstance(known, BaseTransport):
+                    return known.agent
+        except Exception:  # чужой или недосозданный объект; ронять create_task из-за него нельзя
+            return None
 
     def _category(self, name: str) -> str:
         if name.startswith(("src.memory", "memory")):
@@ -37,24 +88,23 @@ class _LogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            agent_id = agent_context.get()
-            fork = self._instances.get(agent_id)
-            if not fork:
+            agent_id = self._find_agent_id()
+            if agent_id is None:
+                category, forks = "global", list(self._instances.values())
+            else:
+                category, forks = self._category(record.name), [self._instances.get(agent_id)]
+            if not any(forks) or self._loop.is_closed():
                 return
-            category = self._category(record.name)
             record.agent_id = agent_id
             text = self.format(record)
             event = {"type": "log", "category": category, "level": record.levelname, "text": text}
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
             # Defer coroutine creation into the closure so a loop that's
             # already shutting down doesn't leave an un-awaited coroutine
             # behind ("RuntimeWarning: coroutine ... was never awaited").
-            loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(fork.send(event, replay=True))
-            )
+            for fork in forks:
+                self._loop.call_soon_threadsafe(
+                    lambda fork=fork: asyncio.ensure_future(fork.send(event, replay=True))
+                )
         except Exception:
             self.handleError(record)
 
@@ -109,7 +159,7 @@ class DashboardFork(WebFork):
         self._default_root: str | None = None
         super().__init__(ref_agent)
         # Singleton stdlib log handler — install once, register fork in
-        # _instances so emit() can route by agent_context.
+        # _instances so emit() can route by agent id.
         if _LogHandler._installed is None:
             handler = _LogHandler()
             handler.setFormatter(logging.Formatter("%(asctime)s %(name)s - %(levelname)s - %(message)s"))
@@ -281,16 +331,8 @@ class DashboardTransport(WebTransport):
 
     _fork_cls = DashboardFork
 
-
     def create_fork(self, agent):
         return DashboardFork(ref_agent=agent)
 
     def get_skills(self):
         return [*super().get_skills(), DashboardSkill(self)]
-
-    def set_agent(self, agent):
-        super().set_agent(agent)
-        # ContextVar-binding — лог-категории и таргетинг _LogHandler идут
-        # по agent_context (read in emit()). Set per-agent set_agent чтобы
-        # каждый task внутри этого агента нашёл своё значение.
-        agent_context.set(agent.id)

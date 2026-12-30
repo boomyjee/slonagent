@@ -48,7 +48,7 @@ class App extends Component {
             rootKey,
             tabs: [LOGS_TAB, ...savedTabs.map(t => ({ ...t, closable: true }))],
             activeTab: savedActive,
-            logs: { agent: [], memory: [], transport: [] },
+            logs: { agent: [], memory: [], transport: [], global: [] },
             gitRefreshKey: 0,
             // CSS @media drives viewport-based layout; this state only
             // says which pane is active when the viewport is mobile.
