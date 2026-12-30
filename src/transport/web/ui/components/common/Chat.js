@@ -48,7 +48,12 @@ export class Chat extends Component {
         this._unsub = unread.subscribe(() => this.forceUpdate());
     }
 
-    componentWillUnmount() { this._unsub?.(); }
+    componentWillUnmount() {
+        this._unsub?.();
+        Object.values(this._processingTimeouts).forEach(clearTimeout);
+    }
+
+    _processingTimeouts = {};   // tid → таймер, гасящий индикатор
 
     async _fetchThreadList() {
         let list = {};
@@ -119,13 +124,19 @@ export class Chat extends Component {
             return;
         }
         if (m === 'send_processing') {
-            this.setState(({ processingByThread }) => ({
-                processingByThread: { ...processingByThread, [tid]: !!ev.active },
-            }));
+            this._setProcessing(tid, !!ev.active);
+            // Сервер повторяет «занят» каждые 4 с. Замолчал — «закончил» потерялось вместе с сокетом.
+            clearTimeout(this._processingTimeouts[tid]);
+            if (ev.active) this._processingTimeouts[tid] = setTimeout(() => this._setProcessing(tid, false), 10000);
             return;
         }
         this._dialogs[tid]?.handleEvent(ev);
     }    
+
+    _setProcessing(tid, active) {
+        this.setState(({ processingByThread }) =>
+            !!processingByThread[tid] === active ? null : { processingByThread: { ...processingByThread, [tid]: active } });
+    }
 
     _tabMenu = (tab) => [
         { label: 'Переименовать', action: () => this._onRenameTab(tab.id) },

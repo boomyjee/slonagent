@@ -329,6 +329,46 @@ async def test_foreign_object_does_not_break_tasks_and_threads(transport):
     assert await Proxy().work() == ("ok", "ok")
 
 
+@pytest.mark.asyncio
+async def test_busy_status_is_repeated_and_not_stored(transport, monkeypatch):
+    sleep, delays, sent = asyncio.sleep, [], []
+
+    async def fast_sleep(seconds):
+        delays.append(seconds)
+        await sleep(0)
+
+    fork = transport.fork
+    fork_send = fork.send
+
+    async def send(event, replay=False):
+        sent.append(event["active"])
+        await fork_send(event, replay=replay)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(fork, "send", send)
+
+    async def let_it_repeat():
+        for _ in range(20):
+            await sleep(0)
+
+    await transport.send_processing(True)
+    await let_it_repeat()
+    assert len(sent) > 2 and all(sent)
+    assert set(delays) == {4}
+
+    await transport.send_processing(False)
+    count = len(sent)
+    await let_it_repeat()
+    assert sent[-1] is False and len(sent) == count
+
+    await transport.send_processing(True)
+    task = transport._processing_task
+    transport.cleanup()
+    await let_it_repeat()
+    assert task.cancelled()
+    assert not [e for e in fork.replay_transport if e["method"] == "send_processing"]
+
+
 def test_route_belongs_to_its_agent(anonymous, monkeypatch):
     fork = WebTransport._forks["test"]
     monkeypatch.setattr(fork, "ref_agent", _LoggingAgent("test"))

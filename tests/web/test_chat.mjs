@@ -171,6 +171,25 @@ test('send_processing flips the per-thread spinner flag', async () => {
     assert.equal(chat.state.processingByThread[''], false);
 });
 
+test('spinner goes out after 10s of silence, a repeat keeps it on', async (t) => {
+    resetStorage();
+    const { chat } = mount();
+    await flush();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const busy = () => chat.handleMessage(ev('send_processing', { thread_id: '', active: true }));
+
+    busy();
+    t.mock.timers.tick(8000);
+    busy();
+    t.mock.timers.tick(8000);
+    await flush();
+    assert.equal(chat.state.processingByThread[''], true);
+
+    t.mock.timers.tick(2000);
+    await flush();
+    assert.equal(chat.state.processingByThread[''], false);
+});
+
 test('thread_rename updates the threads registry (tabs untouched)', async () => {
     resetStorage();
     const { chat } = mount();
@@ -198,8 +217,9 @@ test('opening a new tab creates a stable id and persists only ids', async () => 
     assert.equal(persisted.active, newId);
 });
 
-test('closing a tab removes its dialog and any processing flag', async () => {
+test('closing a tab removes its dialog and any processing flag', async (t) => {
     resetStorage();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const { chat } = mount();
     await flush();
     chat._onAddTab();

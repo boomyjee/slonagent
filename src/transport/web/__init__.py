@@ -25,6 +25,7 @@ class WebTransport(BaseTransport):
         super().__init__()
         self._verbose = verbose
         self.fork: WebFork | None = None
+        self._processing_task: asyncio.Task | None = None
 
     def create_fork(self, agent):
         return WebFork(ref_agent=agent)
@@ -40,6 +41,8 @@ class WebTransport(BaseTransport):
 
     def cleanup(self):
         if self.fork is None: return
+        if self._processing_task:
+            self._processing_task.cancel()
         self.fork.transports.pop(self.agent.thread_id,None)
         self.fork.refcount -= 1
         if self.fork.refcount <= 0:
@@ -77,7 +80,17 @@ class WebTransport(BaseTransport):
         await self._transport_event("on_tool_result", name=name, result=self._preview_tool_result(result))
 
     async def send_processing(self, active: bool):
-        await self._transport_event("send_processing", active=active)
+        if self._processing_task:
+            self._processing_task.cancel()
+            self._processing_task = None
+        await self._transport_event("send_processing", replay=False, active=active)
+        if active:
+            # Не храним, а повторяем: страница после F5 или обрыва узнает из повтора, а без повторов гасит сама.
+            async def repeat():
+                while True:
+                    await asyncio.sleep(4)
+                    await self._transport_event("send_processing", replay=False, active=True)
+            self._processing_task = asyncio.create_task(repeat())
 
     async def inject_message(self, text: str):
         await self._transport_event("inject_message", text=text)
