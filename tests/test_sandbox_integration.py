@@ -659,7 +659,7 @@ class TestGlob:
         assert "y.tsx" in names
         assert "z.js" not in names
 
-    async def test_mtime_sort_oldest_first(self, sandbox):
+    async def test_mtime_sort_newest_first(self, sandbox):
         _, sb, _ = sandbox
         import time
         # Создаём в обратном алфавитном порядке.
@@ -667,8 +667,8 @@ class TestGlob:
             with open(os.path.join(sb.workspace_dir, name), "w") as f: f.write("x")
             time.sleep(0.05)
         r = await sb.glob(pattern="*.txt", path="/workspace")
-        # oldest first — c.txt создан первым, a.txt последним.
-        assert r["filenames"] == ["c.txt", "b.txt", "a.txt"], r["filenames"]
+        # newest first — a.txt создан последним.
+        assert r["filenames"] == ["a.txt", "b.txt", "c.txt"], r["filenames"]
 
     async def test_vcs_excluded(self, sandbox):
         _, sb, _ = sandbox

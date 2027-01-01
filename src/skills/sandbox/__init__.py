@@ -4,7 +4,7 @@ from typing import Annotated
 from urllib.parse import quote
 from agent import Skill, tool
 
-from src.skills.sandbox import script_tools
+from src.skills.sandbox import grep, script_tools
 
 _SHELL_LOG_DIR = "/tmp/_sandbox_shells"
 _BACKGROUND_TIMEOUT = 900  # секунд, если агент не задал свой
@@ -842,7 +842,7 @@ class SandboxSkill(Skill):
         "xml": ["*.xml"],
     }
 
-    @tool("Поиск по regex в файле или каталоге. Пропускает VCS, venv, node_modules и др.")
+    @tool("Поиск по regex в файле или каталоге. Пропускает бинарные, VCS, venv, node_modules и др.")
     async def grep(
         self,
         pattern: str,
@@ -850,7 +850,7 @@ class SandboxSkill(Skill):
         glob: Annotated[str, "Маска имени, например *.py, без {a,b}."] = "",
         type: Annotated[str, "Тип файла, например py, js, ts."] = "",
         output_mode: Annotated[str, "files_with_matches (по умолчанию), content или count."] = "files_with_matches",
-        head_limit: Annotated[int, "По умолчанию 250, 0 — все."] = 250,
+        head_limit: Annotated[int, "По умолчанию 250, 0 — до 10000."] = 250,
         offset: int = 0,
         context: Annotated[int, "Строки до и после в content. Имеет приоритет над before/after."] = 0,
         before: int = 0,
@@ -858,17 +858,15 @@ class SandboxSkill(Skill):
         case_insensitive: bool = False,
         line_numbers: bool = True,
         multiline: Annotated[bool, "Включает DOTALL, контекст не выводится."] = False,
+        timeout: Annotated[int, "Секунд на поиск, потом вернёт найденное."] = 30,
     ):
-        import re, fnmatch
+        import fnmatch
         host_path, err = self._check_path(path)
         if err:
             return err
-        flags = 0
-        if case_insensitive: flags |= re.IGNORECASE
-        if multiline: flags |= re.MULTILINE | re.DOTALL
         try:
-            regex = re.compile(pattern, flags)
-        except re.error as e:
+            regex = grep.compile_pattern(pattern, case_insensitive, multiline)
+        except grep.regex.error as e:
             return {"error": f"Невалидный regex: {e}"}
         if output_mode not in ("content", "files_with_matches", "count"):
             return {"error": f"Неизвестный output_mode: {output_mode}"}
@@ -884,118 +882,17 @@ class SandboxSkill(Skill):
                 return False
             return True
 
-        def _scan():
-            files = []
-            if os.path.isfile(host_path):
-                files = [host_path]
-            else:
-                for root, dirs, fnames in os.walk(host_path):
-                    dirs[:] = [d for d in dirs if d not in self._SCAN_EXCLUDE]
-                    for fn in fnames:
-                        if not _matches_filter(fn):
-                            continue
-                        files.append(os.path.join(root, fn))
+        if min(head_limit, offset, context, before, after) < 0:
+            return {"error": "Лимит, смещение и контекст должны быть неотрицательными"}
+        return await asyncio.to_thread(
+            grep.scan, host_path, regex, output_mode,
+            exclude=self._SCAN_EXCLUDE, accept=_matches_filter,
+            head_limit=head_limit, offset=offset, multiline=multiline,
+            before=context or before, after=context or after, line_numbers=line_numbers,
+            timeout=timeout,
+        )
 
-            def rel(fp):
-                r = os.path.relpath(fp, host_path) if os.path.isdir(host_path) else os.path.basename(fp)
-                return r.replace(os.sep, "/")
-
-            def _apply_pagination(items: list) -> tuple[list, int | None]:
-                """[items, applied_limit_if_truncated]. head_limit=0 → без лимита."""
-                sliced = items[offset:]
-                if head_limit == 0:
-                    return sliced, None
-                limit = head_limit
-                truncated = len(sliced) > limit
-                return sliced[:limit], (limit if truncated else None)
-
-            if output_mode == "files_with_matches":
-                matched = []
-                for fpath in files:
-                    try:
-                        with open(fpath, encoding="utf-8", errors="replace") as f:
-                            if regex.search(f.read()):
-                                matched.append(fpath)
-                    except (UnicodeDecodeError, PermissionError):
-                        continue
-                # Сортировка по mtime (oldest first) — как rg --sort=modified.
-                try:
-                    matched.sort(key=lambda p: os.path.getmtime(p))
-                except OSError:
-                    pass
-                paged, applied = _apply_pagination(matched)
-                result = {"mode": "files_with_matches",
-                          "filenames": [rel(p) for p in paged],
-                          "numFiles": len(paged)}
-                if applied is not None: result["appliedLimit"] = applied
-                if offset: result["appliedOffset"] = offset
-                return result
-
-            if output_mode == "count":
-                entries = []
-                for fpath in files:
-                    try:
-                        with open(fpath, encoding="utf-8", errors="replace") as f:
-                            n = len(regex.findall(f.read()))
-                        if n: entries.append((rel(fpath), n))
-                    except (UnicodeDecodeError, PermissionError):
-                        continue
-                paged, applied = _apply_pagination(entries)
-                content_lines = [f"{p}:{n}" for p, n in paged]
-                result = {"mode": "count",
-                          "content": "\n".join(content_lines),
-                          "filenames": [],
-                          "numFiles": len(paged),
-                          "numMatches": sum(n for _, n in paged)}
-                if applied is not None: result["appliedLimit"] = applied
-                if offset: result["appliedOffset"] = offset
-                return result
-
-            # output_mode == "content"
-            # Контекст: -C / context имеет приоритет над -B/-A.
-            ctx_before = context if context else before
-            ctx_after = context if context else after
-            all_lines = []
-            for fpath in files:
-                try:
-                    with open(fpath, encoding="utf-8", errors="replace") as f:
-                        text = f.read()
-                except (UnicodeDecodeError, PermissionError):
-                    continue
-                file_lines = text.splitlines()
-                r = rel(fpath)
-                def _fmt(line_idx: int) -> str:  # 0-based -> с/без номера
-                    num = line_idx + 1
-                    body = file_lines[line_idx] if line_idx < len(file_lines) else ""
-                    return f"{r}:{num}:{body}" if line_numbers else f"{r}:{body}"
-                if multiline:
-                    for m in regex.finditer(text):
-                        start_line = text[:m.start()].count("\n")
-                        end_line = start_line + m.group(0).count("\n")
-                        for i in range(start_line, end_line + 1):
-                            if i < len(file_lines):
-                                all_lines.append(_fmt(i))
-                else:
-                    for i, line in enumerate(file_lines):
-                        if regex.search(line):
-                            lo = max(0, i - ctx_before)
-                            hi = min(len(file_lines) - 1, i + ctx_after)
-                            for j in range(lo, hi + 1):
-                                all_lines.append(_fmt(j))
-            paged, applied = _apply_pagination(all_lines)
-            result = {"mode": "content",
-                      "content": "\n".join(paged),
-                      "numFiles": 0,
-                      "filenames": [],
-                      "numLines": len(paged)}
-            if applied is not None: result["appliedLimit"] = applied
-            if offset: result["appliedOffset"] = offset
-            return result
-
-        # Скан больших деревьев занимает минуты — не блокируем event loop.
-        return await asyncio.to_thread(_scan)
-
-    @tool("Найти файлы в каталоге по glob (** и {a,b}). До 100 по mtime от старых к новым, без служебных папок.")
+    @tool("Найти файлы в каталоге по glob (** и {a,b}). До 100 по mtime от новых к старым, без служебных папок.")
     async def glob(self, pattern: str, path: str):
         import glob as glob_module
         host_path, err = self._check_path(path)
@@ -1027,8 +924,7 @@ class SandboxSkill(Skill):
                     except OSError:
                         mtime = 0.0
                     matches[rel_path] = mtime
-            # rg --sort=modified — ascending (oldest first).
-            ordered = sorted(matches.items(), key=lambda x: x[1])
+            ordered = sorted(matches.items(), key=lambda x: x[1], reverse=True)
             LIMIT = 100
             truncated = len(ordered) > LIMIT
             return {"filenames": [p for p, _ in ordered[:LIMIT]],
